@@ -1,20 +1,11 @@
-name: Build Pixal3D RunPod Image
+name: Build Pixal3D image for Suanli
 
 on:
-  workflow_dispatch:
-    inputs:
-      pixal3d_ref:
-        description: "Pixal3D branch or commit SHA (blank uses the Dockerfile pin)"
-        required: false
   push:
-    branches: [main]
+    branches: [codex/suanli-pixal3d]
 
 permissions:
   contents: read
-  packages: write
-
-env:
-  IMAGE_NAME: pixal3d-runpod-serverless
 
 jobs:
   test:
@@ -23,47 +14,33 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: "3.10"
       - run: python -m unittest discover -s tests
 
   build:
-    name: Build and push GHCR image
     needs: test
     runs-on: ubuntu-22.04
-
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/share/powershell || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /usr/local/share/powershell || true
           sudo rm -rf /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
           docker system prune -af || true
           df -h
-
-      - name: Set lowercase owner
-        run: echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
+      - uses: docker/setup-buildx-action@v3
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64
           push: true
-          build-args: ${{ inputs.pixal3d_ref && format('PIXAL3D_REF={0}', inputs.pixal3d_ref) || '' }}
-          tags: |
-            ghcr.io/${{ env.OWNER_LC }}/${{ env.IMAGE_NAME }}:latest
-            ghcr.io/${{ env.OWNER_LC }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ghcr.io/phantomxm2021/pixal3d-suanli:sha-${{ github.sha }}
