@@ -1,0 +1,49 @@
+name: Build Stable Audio CPU Benchmark Image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/stable-audio-runpod']
+    paths:
+      - 'stable-audio-cpu-benchmark/**'
+      - '.github/workflows/build-stable-audio-cpu-benchmark.yml'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set image repository
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/stable-audio-3-runpod" >> "$GITHUB_ENV"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and publish CPU benchmark
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: stable-audio-cpu-benchmark/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:cpu-${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Report immutable image reference
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: printf '`%s@%s`\n' "$IMAGE" "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
