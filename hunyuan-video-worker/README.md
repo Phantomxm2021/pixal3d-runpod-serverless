@@ -2,7 +2,7 @@
 
 RunPod 的异步 Queue Worker。上传一张图，生成 480p 视频，按指定 FPS 抽帧，再抠图、修复循环并打包。输出统一尺寸的 RGBA 图集、帧坐标、时长和轴心。可同时返回生成的 MP4。
 
-默认使用 480p I2V Step Distilled、8 步、49 个源帧、12 FPS 图集和最长边 192 px。49 个源帧按 24 FPS 覆盖 2 秒。需要更多动态细节时可选择 12 步。
+默认使用 480p I2V Step Distilled、8 步、49 个源帧、12 FPS 图集和最长边 192 px。49 个源帧按 24 FPS 覆盖 2 秒。4 步可用于快速预览，12 步可用于质量对照。
 
 ## 部署
 
@@ -56,22 +56,34 @@ curl -fsS "https://api.runpod.ai/v2/$RUNPOD_ENDPOINT_ID/status/$JOB_ID" \
 | --- | --- | --- |
 | `image_base64` | 必填 | PNG、JPEG 或 WebP。支持 Base64 和带 MIME 类型的 Data URL。最多 7 MB、16 MP，短边至少 32 px，长短边比例最多 4:1 |
 | `prompt` | 待机动作 | 动作描述，最多 1,000 字符 |
-| `steps` | 8 | 可选 8 或 12，均使用 Step Distilled |
+| `steps` | 8 | 可选 4、8 或 12，均使用 Step Distilled |
 | `video_frames` | 49 | 支持 33、49、73、97、121，分别约 1.33、2、3、4、5 秒 |
 | `fps` | 12 | 图集播放帧率，6–24 的整数 |
 | `sprite_size` | 192 | 单帧最长边上限，32–512 px |
 | `columns` | 自动 | 可选 1–32 列，图集每边最多 4096 px |
 | `background` | `auto` | 透明源图自动使用绿幕，其他源图使用 IS-Net 主体分割。可显式使用 `subject`、`green`、`black`、`none` |
-| `loop` | `crossfade` | 选择最接近起点的后段帧并淡化接缝。也可使用 `pingpong` 往返播放或 `none` 保留顺序 |
+| `loop` | `auto` | 按前景和运动方向寻找完整周期，找不到时保留顺序。`cycle` 强制尝试找周期。`idle` 在没有匹配周期时可改用往返。还支持 `crossfade`、`pingpong` 和 `none` |
 | `include_video` | `false` | 返回原始生成视频，H.264，24 FPS |
 | `seed` | 随机 | 0 至 4294967295 的整数 |
 
-`black` 适用于黑底的发光、火焰和粒子。黑色造型细节建议使用 `subject` 或 `green`。带绿色前景的透明图指定 `subject`，以保留该颜色。往返播放适合呼吸、摆动等能自然反向的动作。淡化接缝可能缩短实际循环并产生少量重影。
+`black` 适用于黑底的发光、火焰和粒子。黑色造型细节建议使用 `subject` 或 `green`。带绿色前景的透明图指定 `subject`，以保留该颜色。走跑可用 `cycle`，呼吸和摆动可用 `idle`，单次攻击和爆发特效用 `none`。`loop.closed` 表示是否生成了循环，有 `reason` 时可用于诊断自动选择。`idle` 的往返结果在未指定 `columns` 时复用反向帧的纹理位置，动画顺序以 JSON 为准。旧版淡化可显式设为 `crossfade`，仍可能出现重影。
 
 ## 读取图集
 
 默认响应包含 `output.sprites_png_base64` 和 `output.atlas`。配置对象存储后读取 `output.bundle_url`。返回 `frame_count`、`fps`、实际抠图方式、循环方式、种子与各阶段耗时。内联模式下 PNG 和可选 MP4 的合计上限是 7 MB。
 
+`model_load_ms` 记录首次初始化模型的时间，`inference_ms` 记录视频推理，`postprocess_ms` 包含图集和可选 MP4 编码。RunPod 返回的 `delayTime` 是端到端体验中的排队与启动时间，估算费用时应使用 Worker 实际计费时间。
+
 图集 JSON 使用 TexturePacker JSON Hash 布局。`animations.animation` 提供顺序，`frames` 的 `frame` 是图集中不含边距的像素矩形，`duration` 为毫秒。所有帧使用同一个裁剪区和轴心，因此播放时可复用同一位置。若 RunPod 报告 `FAILED`，使用响应的 `error` 诊断输入或检查 Worker 日志。
+
+## 在 CPU 上重打包
+
+首次请求带 `include_video: true` 并保存 MP4。之后可以在安装了 FFmpeg、NumPy 和 Pillow 的机器上调整帧率、图集大小和循环策略，复用同一次视频生成。
+
+```sh
+python3 repack.py source.mp4 --background green --loop idle --fps 12 --output ./knight-idle
+```
+
+输出目录须为新目录。`subject` 模式还需要 ONNX Runtime，并通过 `HY_VIDEO_MASK_MODEL` 提供 IS-Net 权重路径，文件来源和校验值见 Dockerfile。MP4 是有损编码，边缘像素可能与首次从模型内存帧生成的 PNG 略有差异。
 
 Powered by Tencent HY. [Tencent HunyuanVideo 1.5 Community License](https://huggingface.co/tencent/HunyuanVideo-1.5/blob/main/LICENSE)

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from sprites import SOURCE_FPS, pack_sheet, remove_background, repair_loop, sample_frames
+from sprites import BACKGROUND_MODES, LOOP_MODES, SOURCE_FPS, process_frames
 
 MODEL = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v_step_distilled"
 REVISION = "854c04a4c8a53d990b418c7478f0802c0fc8c726"
@@ -54,13 +54,13 @@ def option(data, name, default, kind, valid):
 def parse_options(data):
     return Options(
         prompt=option(data, "prompt", DEFAULT_PROMPT, str, lambda x: 0 < len(x.strip()) <= 1000).strip(),
-        steps=option(data, "steps", 8, int, lambda x: x in (8, 12)),
+        steps=option(data, "steps", 8, int, lambda x: x in (4, 8, 12)),
         video_frames=option(data, "video_frames", 49, int, lambda x: x in (33, 49, 73, 97, 121)),
         fps=option(data, "fps", 12, int, lambda x: 6 <= x <= 24),
         sprite_size=option(data, "sprite_size", 192, int, lambda x: 32 <= x <= 512),
         columns=option(data, "columns", None, int, lambda x: 1 <= x <= 32) if "columns" in data else None,
-        background=option(data, "background", "auto", str, lambda x: x in ("auto", "subject", "green", "black", "none")),
-        loop=option(data, "loop", "crossfade", str, lambda x: x in ("crossfade", "pingpong", "none")),
+        background=option(data, "background", "auto", str, lambda x: x == "auto" or x in BACKGROUND_MODES),
+        loop=option(data, "loop", "auto", str, lambda x: x in LOOP_MODES),
         include_video=option(data, "include_video", False, bool, lambda x: True),
         seed=option(data, "seed", secrets.randbits(32), int, lambda x: 0 <= x < 2**32),
     )
@@ -132,7 +132,10 @@ def generate_video(image, options, background):
         "black": "Keep the solid pure black background unchanged.",
     }.get(background, "")
     prompt = f"{options.prompt} Locked camera, stable framing, consistent subject design. {hint}".strip()
+    cold_model = pipeline.cache_info().currsize == 0
+    loading_started = time.monotonic()
     pipe = pipeline()
+    loaded = time.monotonic()
     frames = pipe(
         image=image,
         prompt=prompt,
@@ -143,7 +146,10 @@ def generate_video(image, options, background):
     ).frames[0]
     if len(frames) != options.video_frames:
         raise RuntimeError(f"Video pipeline returned {len(frames)} frames.")
-    return frames
+    return frames, {
+        "model_load_ms": round((loaded - loading_started) * 1000) if cold_model else 0,
+        "inference_ms": round((time.monotonic() - loaded) * 1000),
+    }
 
 
 def encode_video(frames):
@@ -209,13 +215,13 @@ def handler(job):
 
     try:
         start = time.monotonic()
-        frames = generate_video(image, options, background)
+        frames, generation_timing = generate_video(image, options, background)
         generated = time.monotonic()
 
-        samples = sample_frames(frames, options.fps)
-        foregrounds = remove_background(samples, background)
-        repaired, loop = repair_loop(foregrounds, options.loop)
-        png, atlas = pack_sheet(repaired, options.fps, options.sprite_size, options.columns, loop)
+        png, atlas = process_frames(
+            frames, options.fps, options.sprite_size, options.columns, background, options.loop,
+        )
+        meta = atlas["meta"]
         video = encode_video(frames) if options.include_video else None
         processed = time.monotonic()
 
@@ -230,12 +236,13 @@ def handler(job):
             "steps": options.steps,
             "seed": options.seed,
             "background": background,
-            "frame_count": len(repaired),
+            "frame_count": meta["frame_count"],
             "fps": options.fps,
-            "loop": loop,
+            "loop": meta["loop"],
             "source_frame_count": len(frames),
             "source_fps": SOURCE_FPS,
             "generation_ms": round((generated - start) * 1000),
+            **generation_timing,
             "postprocess_ms": round((processed - generated) * 1000),
         }
     except ValueError as exc:
