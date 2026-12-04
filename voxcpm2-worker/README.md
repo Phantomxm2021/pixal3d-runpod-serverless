@@ -61,8 +61,8 @@ RunPod Queue Serverless worker。用自然语言设计原创角色音色，也�
 
 ## 部署与性能
 
-1. GitHub Actions 的 **Build VoxCPM2 RunPod Image** 构建 Linux amd64 镜像并发布到 `ghcr.io/<owner>/voxcpm2-runpod`。使用 workflow 输出的镜像 digest。私有 GHCR 包需要在 RunPod 选择可读取该包的镜像凭据。
-2. 创建 Queue 类型端点。选择 16 GB GPU 档位、每 worker 一卡、Active workers = 0、Max workers = 1、FlashBoot 开启、Idle timeout = 5 秒、Execution timeout = 300 秒。以当前端点设置为准。
+1. 从已连接的 GitHub 仓库部署源码时，选择 VoxCPM2 分支，Dockerfile 填 `/voxcpm2-worker/Dockerfile`，Build context 填 `/voxcpm2-worker`。也可以用 **Build VoxCPM2 RunPod Image** 的 GitHub Actions 镜像 digest。私有镜像需要 RunPod 镜像读取凭据。
+2. 创建 Queue 类型端点。选择 RTX 4000 Ada 或 RTX A4000 16 GB、每 worker 一卡、Active workers = 0、Max workers = 1、Idle timeout = 15 秒、Execution timeout = 300 秒。有可用 FlashBoot 名额时可启用。
 3. RunPod **Model** 字段填 `openbmb/VoxCPM2`。Worker 默认从 `/runpod-volume/huggingface-cache/hub` 读缓存，不会在请求期间下载权重。自备权重时可用 `VOXCPM_MODEL_PATH`。选用其他 Hugging Face 缓存时可设置 `HF_HUB_CACHE` 与 `VOXCPM_MODEL_REVISION`。只有配置 `VOXCPM_ALLOW_DOWNLOAD=1` 才允许从 Hugging Face 下载。
 4. 设置 `VOXCPM_R2_BUCKET`、`VOXCPM_R2_ENDPOINT_URL`，以及 RunPod Secret 注入的 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`。参考上传使用 `voxcpm2/incoming/`，音色与音频分别使用 `voxcpm2/voices/`、`voxcpm2/audio/`。
 

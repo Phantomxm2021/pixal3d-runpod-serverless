@@ -18,6 +18,6 @@ async def handler(job):
 
 
 if __name__ == "__main__":
-    from runpod.serverless import start
+    import runpod
 
-    start({"handler": handler})
+    runpod.serverless.start({"handler": handler})

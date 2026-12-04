@@ -19,5 +19,10 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu12
     && pip check \
     && python -c 'import flash_attn, torch, torchcodec; from nanovllm_voxcpm import VoxCPM; assert torch.version.cuda == "12.6" and torch.compiled_with_cxx11_abi()'
 
+# Triton and TorchInductor compile native launchers when the GPU model warms up.
+RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+ENV CC=gcc CXX=g++
+
 COPY service.py handler.py ./
 CMD ["python", "-u", "handler.py"]
