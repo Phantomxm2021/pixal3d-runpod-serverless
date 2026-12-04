@@ -1,0 +1,27 @@
+diff --git a/hymotion/utils/smplh2woodfbx.py b/hymotion/utils/smplh2woodfbx.py
+--- a/hymotion/utils/smplh2woodfbx.py
++++ b/hymotion/utils/smplh2woodfbx.py
+@@ -315,10 +315,10 @@
+     """
+     # Configure IOSettings to embed textures/media
+     ios = fbxManager.GetIOSettings()
+-    if embed_textures:
+-        ios.SetBoolProp(fbx.EXP_FBX_EMBEDDED, True)
+-        ios.SetBoolProp(fbx.EXP_FBX_MATERIAL, True)
+-        ios.SetBoolProp(fbx.EXP_FBX_TEXTURE, True)
++    # RunPod worker change: keep motion FBX files small enough for inline delivery.
++    ios.SetBoolProp(fbx.EXP_FBX_EMBEDDED, embed_textures)
++    ios.SetBoolProp(fbx.EXP_FBX_MATERIAL, embed_textures)
++    ios.SetBoolProp(fbx.EXP_FBX_TEXTURE, embed_textures)
+
+     exporter = fbx.FbxExporter.Create(fbxManager, "")
+     isInitialized = exporter.Initialize(filename, -1, ios)
+@@ -431,7 +431,7 @@
+         temp_file = tmp_f.name
+
+     try:
+-        _saveScene(temp_file, fbxManager, fbxScene)
++        _saveScene(temp_file, fbxManager, fbxScene, embed_textures=False)
+         shutil.copy2(temp_file, save_fn)
+         os.remove(temp_file)
+         print(f"Successfully saved FBX to: {save_fn}")

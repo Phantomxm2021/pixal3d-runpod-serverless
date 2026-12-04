@@ -1,0 +1,13 @@
+runpod==2.4.1
+huggingface_hub==0.36.0
+transformers==4.53.3
+accelerate==1.9.0
+safetensors==0.5.3
+torchdiffeq==0.2.5
+einops==0.8.1
+numpy==1.26.4
+scipy==1.15.3
+transforms3d==0.4.2
+PyYAML==6.0.2
+openai==1.78.1
+fbxsdkpy @ https://gitlab.inria.fr/api/v4/projects/18692/packages/pypi/files/bb90a6ea6b8b94469eabc371c790ea31096e6c0a21faf38152818ffdecd8315f/fbxsdkpy-2020.1.post2-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=bb90a6ea6b8b94469eabc371c790ea31096e6c0a21faf38152818ffdecd8315f
