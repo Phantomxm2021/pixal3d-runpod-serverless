@@ -7,10 +7,10 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from blender_io import BlenderIO
 from handler import CHECKPOINT, InvalidInput, elapsed_ms
 from src.model.tokenrig import TokenRig
 from src.rig_package.info.asset import Asset
-from src.rig_package.parser.bpy import BpyParser, clean_bpy, transfer_rigging
 from src.tokenizer.spec import TokenizeInput
 
 MAX_VERTICES = 300_000
@@ -23,25 +23,20 @@ class Runtime:
             raise RuntimeError("SkinTokens requires an NVIDIA GPU with BF16 support.")
         torch.set_float32_matmul_precision("high")
         self.model = TokenRig.load_from_system_checkpoint(CHECKPOINT).eval().to("cuda")
+        self.blender = BlenderIO()
         self.transform = self.model.get_predict_transform()
         if self.transform is None:
             raise RuntimeError("The SkinTokens checkpoint has no prediction transform.")
 
-    def generate(self, source, result, seed, beams, use_skeleton, preserve_materials):
-        try:
-            return self._generate(source, result, seed, beams, use_skeleton, preserve_materials)
-        finally:
-            clean_bpy()
-
     @torch.inference_mode()
-    def _generate(self, source, result, seed, beams, use_skeleton, preserve_materials):
+    def generate(self, source, result, seed, beams, use_skeleton, preserve_materials):
         timing = {}
         started = perf_counter()
         random.seed(seed)
         np.random.seed(seed)
         torch.manual_seed(seed)
 
-        asset = BpyParser.load(str(source))
+        asset = self.blender.request("load", str(source))
         if not (0 < asset.vertices.shape[0] <= MAX_VERTICES and 0 < asset.faces.shape[0] <= MAX_TRIANGLES):
             raise InvalidInput(f"Mesh must have 1–{MAX_VERTICES} vertices and 1–{MAX_TRIANGLES} triangles.")
         if not np.isfinite(asset.vertices).all() or not np.ptp(asset.vertices, axis=0).any():
@@ -82,12 +77,7 @@ class Runtime:
             joints=decoded.joints, parents=np.asarray(decoded.parents),
             cls=asset.cls, path=asset.path,
         )
-        if preserve_materials:
-            transfer_rigging(
-                source_asset=rig, target_path=str(source), export_path=str(result), group_per_vertex=4
-            )
-        else:
-            BpyParser.export(rig, filepath=str(result), group_per_vertex=4)
+        self.blender.request("export", str(source), str(result), rig, preserve_materials, seed)
         timing["export_ms"] = elapsed_ms(started)
 
         return {

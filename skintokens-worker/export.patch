@@ -1,0 +1,19 @@
+diff --git a/src/rig_package/parser/bpy.py b/src/rig_package/parser/bpy.py
+index fc33b8c..4b8af83 100755
+--- a/src/rig_package/parser/bpy.py
++++ b/src/rig_package/parser/bpy.py
+@@ -657 +657,3 @@ def make_asset(
+-            # clean vertex groups first in case skin exists
++            # Replace inherited joint groups before writing the new weights.
++            # Clearing a fixed range can access vertices beyond a small mesh.
++            groups = []
+@@ -659 +661,4 @@ def make_asset(
+-                ob.vertex_groups[name].remove(range(990))
++                group = ob.vertex_groups.get(name)
++                if group is not None:
++                    ob.vertex_groups.remove(group)
++                groups.append(ob.vertex_groups.new(name=name))
+@@ -663,2 +668 @@ def make_asset(
+-                    n = joint_names[j]
+-                    ob.vertex_groups[n].add([v], vertex_group_reweight[v, ii], 'REPLACE')
++                    groups[j].add([v], vertex_group_reweight[v, ii], 'REPLACE')

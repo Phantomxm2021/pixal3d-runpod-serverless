@@ -43,7 +43,9 @@ shutil.rmtree("models/Qwen3-0.6B/.cache", ignore_errors=True)
 PY
 
 ENV HF_HUB_OFFLINE=1
-COPY handler.py runtime.py ./
+COPY export.patch /tmp/export.patch
+RUN git apply --unidiff-zero /tmp/export.patch
+COPY handler.py runtime.py blender_io.py verify_blender.py ./
 RUN python - <<'PY'
 import boto3
 import bpy
@@ -60,5 +62,7 @@ assert "import_pack_images" in bpy.ops.import_scene.gltf.get_rna_type().properti
 model = TokenRig.load_from_system_checkpoint(CHECKPOINT)
 assert model.transformer.config._attn_implementation == "sdpa"
 PY
+
+RUN python verify_blender.py
 
 CMD ["python", "-c", "from handler import start; start()"]

@@ -5,10 +5,10 @@
 ## RunPod 部署
 
 - 用 **Build SkinTokens RunPod Image** 生成的镜像 digest 新建 Queue endpoint。也可以从 GitHub 源码构建，Dockerfile 路径填 `/skintokens-worker/Dockerfile`，Build context 填 `/skintokens-worker`。容器命令用镜像默认值。
-- 选单张 **RTX 4090（24 GB）**，启用 FlashBoot，Active Workers 设为 0，Max Workers 设为 1，Idle Timeout 设为 15 秒，Execution Timeout 设为 300 秒，Container Disk 设为 20 GB。一个 worker 同时处理一个 GLB。低频调用可缩容到零。
+- 选单张 **RTX 4090（24 GB）**。有可用名额时启用 FlashBoot。Active Workers 设为 0，Max Workers 设为 1，Idle Timeout 设为 15 秒，Execution Timeout 设为 300 秒，Container Disk 设为 20 GB。一个 worker 同时处理一个 GLB。低频调用可缩容到零。
 - 配置 `SKINTOKENS_R2_BUCKET` 和 `SKINTOKENS_R2_ENDPOINT_URL`。用 RunPod Secrets 注入 `AWS_ACCESS_KEY_ID` 和 `AWS_SECRET_ACCESS_KEY`。R2 凭据需要读写同一个私有桶。R2 endpoint 使用 `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`。
 
-镜像包含两个固定版本的权重和 Qwen 配置，运行时离线。模型首次生成时载入 GPU，此后由同一个 worker 复用。推理使用 BF16、PyTorch SDPA 和 KV cache。默认用 3 条 beam，上游示例默认 10 条。减少 beam 能降低自回归生成的计算量，也可能改变骨架结果。用同一输入和 seed 对比 `num_beams=1`、`3`、`10` 后再按资产选择。
+镜像包含两个固定版本的权重和 Qwen 配置，运行时离线。模型首次生成时载入 GPU，此后由同一个 worker 复用。Blender 导入和导出在独立进程运行。推理使用 BF16、PyTorch SDPA 和 KV cache。默认用 3 条 beam，上游示例默认 10 条。减少 beam 能降低自回归生成的计算量，也可能改变骨架结果。用同一输入和 seed 对比 `num_beams=1`、`3`、`10` 后再按资产选择。
 
 ## API
 
