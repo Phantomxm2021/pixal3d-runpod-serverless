@@ -4,7 +4,7 @@ import unittest
 
 from PIL import Image, ImageDraw
 
-from sprites import pack_sheet, process_frames, remove_background, repair_loop
+from sprites import pack_sheet, parse_one_shot, process_frames, remove_background, repair_loop, retime_action
 
 
 def character_pose(phase):
@@ -71,6 +71,17 @@ class LoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Horizontal atlas exceeds"):
             pack_sheet([frame] * 8, 12, 512, None, {"method": "none"}, True, layout="horizontal")
 
+    def test_loop_seam_measures_exported_playback_order(self):
+        shades = [0, 64, 128, 192, 128, 64]
+        frames = [Image.new("RGBA", (48, 48), (shade, shade, shade, 255)) for shade in shades]
+        loop = {"method": "cycle", "closed": True}
+        _, atlas = pack_sheet(frames, 12, 48, None, loop, output_frames=3)
+        seam = atlas["meta"]["loop"]["seam"]
+        expected_seam = 128 / 255 * 3 / 4
+        self.assertAlmostEqual(seam["last_to_first"], expected_seam, places=6)
+        self.assertAlmostEqual(seam["adjacent_p95"], expected_seam * 0.95, places=6)
+        self.assertNotIn("seam", loop)
+
     def test_green_despill_removes_edge_cast_and_preserves_interior(self):
         frame = Image.new("RGB", (12, 12), (0, 255, 0))
         ImageDraw.Draw(frame).rectangle((3, 3, 8, 8), fill=(110, 125, 105))
@@ -78,6 +89,43 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(result.getpixel((0, 0)), (0, 0, 0, 0))
         self.assertEqual(result.getpixel((3, 5)), (110, 110, 105, 255))
         self.assertEqual(result.getpixel((5, 5)), (110, 125, 105, 255))
+
+    def test_registered_reference_keeps_its_height_when_an_action_expands_the_crop(self):
+        base = character_pose(0)
+        attack = base.copy()
+        ImageDraw.Draw(attack).line((40, 40, 78, 12), fill="#4388a9", width=3)
+        reference = [base] * 5
+        expanded = [base, base, attack, attack, attack]
+        variants = []
+        for frames in (reference, expanded):
+            png, atlas = process_frames(frames, 24, 80, None, "none", "none", character_height=48)
+            image = Image.open(io.BytesIO(png))
+            record = atlas["frames"]["frame_000"]
+            rect = record["frame"]
+            frame = image.crop((rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"]))
+            top, bottom = frame.getchannel("A").point(lambda x: 255 if x >= 128 else 0).getbbox()[1::2]
+            self.assertAlmostEqual(bottom - top, 48, delta=1)
+            variants.append(atlas["meta"]["registration"])
+        self.assertEqual(variants[0]["source_anchor"], variants[1]["source_anchor"])
+
+    def test_one_shot_keeps_the_phase_starts_and_the_final_source_pose(self):
+        frames = [character_pose(index * math.tau / 12) for index in range(12)]
+        shot = parse_one_shot({
+            "startup_ms": 200, "active_ms": 150, "recovery_ms": 350, "source_frames": [1, 3, 8, 11],
+        }, len(frames), 8)
+        indices, durations, timing = retime_action(frames, 12, 8, shot)
+        self.assertEqual([indices[0], indices[2], indices[4], indices[-1]], [1, 3, 8, 11])
+        self.assertEqual(sum(durations[:2]), 200)
+        self.assertEqual(sum(durations[:4]), 350)
+        self.assertEqual(sum(durations), 700)
+        _, atlas = process_frames(frames, 12, 80, None, "none", "none", output_frames=8, one_shot=shot)
+        self.assertEqual(atlas["meta"]["one_shot"], timing)
+        self.assertFalse(atlas["meta"]["loop"]["closed"])
+        self.assertEqual([frame["duration"] for frame in atlas["frames"].values()], durations)
+
+    def test_one_shot_rejects_unordered_source_frames(self):
+        with self.assertRaisesRegex(ValueError, "four increasing"):
+            parse_one_shot({"startup_ms": 30, "active_ms": 30, "recovery_ms": 30, "source_frames": [0, 5, 3, 8]}, 12, 8)
 
 
 if __name__ == "__main__":

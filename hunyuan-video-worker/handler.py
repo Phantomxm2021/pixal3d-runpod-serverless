@@ -17,7 +17,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from sprites import BACKGROUND_MODES, LAYOUTS, LOOP_MODES, PIVOTS, SOURCE_FPS, process_frames
+from sprites import BACKGROUND_MODES, LAYOUTS, LOOP_MODES, PIVOTS, SOURCE_FPS, OneShot, parse_one_shot, process_frames
 
 MODEL = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v_step_distilled"
 REVISION = "854c04a4c8a53d990b418c7478f0802c0fc8c726"
@@ -41,6 +41,8 @@ class Options:
     layout: str
     output_frames: int | None
     pivot_mode: str
+    character_height: int | None
+    one_shot: OneShot | None
     background: str
     loop: str
     include_video: bool
@@ -59,18 +61,34 @@ def parse_options(data):
     layout = option(data, "layout", "auto", str, lambda x: x in LAYOUTS)
     if layout == "horizontal" and "columns" in data:
         raise ValueError("Use either layout=horizontal or columns.")
+    video_frames = option(data, "video_frames", 49, int, lambda x: x in (33, 49, 73, 97, 121))
+    sprite_size = option(data, "sprite_size", 192, int, lambda x: 32 <= x <= 512)
+    output_frames = option(data, "output_frames", None, int, lambda x: 1 <= x <= 64) if "output_frames" in data else None
+    pivot_mode = option(data, "pivot_mode", "ground", str, lambda x: x in PIVOTS)
+    background = option(data, "background", "auto", str, lambda x: x == "auto" or x in BACKGROUND_MODES)
+    character_height = None
+    if "character_height" in data:
+        character_height = option(data, "character_height", None, int, lambda x: 16 <= x <= sprite_size)
+        if pivot_mode != "ground" or background == "none":
+            raise ValueError("character_height requires a ground pivot and a background removal mode.")
+    one_shot = parse_one_shot(data["one_shot"], video_frames, output_frames) if "one_shot" in data else None
+    loop = option(data, "loop", "none" if one_shot else "auto", str, lambda x: x in LOOP_MODES)
+    if one_shot and loop != "none":
+        raise ValueError("one_shot requires loop=none.")
     return Options(
         prompt=option(data, "prompt", DEFAULT_PROMPT, str, lambda x: 0 < len(x.strip()) <= 1000).strip(),
         steps=option(data, "steps", 8, int, lambda x: x in (4, 8, 12)),
-        video_frames=option(data, "video_frames", 49, int, lambda x: x in (33, 49, 73, 97, 121)),
+        video_frames=video_frames,
         fps=option(data, "fps", 12, int, lambda x: 6 <= x <= 24),
-        sprite_size=option(data, "sprite_size", 192, int, lambda x: 32 <= x <= 512),
+        sprite_size=sprite_size,
         columns=option(data, "columns", None, int, lambda x: 1 <= x <= 32) if "columns" in data else None,
         layout=layout,
-        output_frames=option(data, "output_frames", None, int, lambda x: 1 <= x <= 64) if "output_frames" in data else None,
-        pivot_mode=option(data, "pivot_mode", "ground", str, lambda x: x in PIVOTS),
-        background=option(data, "background", "auto", str, lambda x: x == "auto" or x in BACKGROUND_MODES),
-        loop=option(data, "loop", "auto", str, lambda x: x in LOOP_MODES),
+        output_frames=output_frames,
+        pivot_mode=pivot_mode,
+        character_height=character_height,
+        one_shot=one_shot,
+        background=background,
+        loop=loop,
         include_video=option(data, "include_video", False, bool, lambda x: True),
         include_bundle=option(data, "include_bundle", False, bool, lambda x: True),
         seed=option(data, "seed", secrets.randbits(32), int, lambda x: 0 <= x < 2**32),
@@ -242,6 +260,7 @@ def handler(job):
         png, atlas = process_frames(
             frames, options.fps, options.sprite_size, options.columns, background, options.loop,
             layout=options.layout, output_frames=options.output_frames, pivot_mode=options.pivot_mode,
+            character_height=options.character_height, one_shot=options.one_shot,
         )
         meta = atlas["meta"]
         video = encode_video(frames) if options.include_video else None
@@ -268,6 +287,7 @@ def handler(job):
             **generation_timing,
             "postprocess_ms": round((processed - generated) * 1000),
             "delivery_ms": round((time.monotonic() - processed) * 1000),
+            **{field: meta[field] for field in ("registration", "one_shot") if field in meta},
         }
     except ValueError as exc:
         return {"error": str(exc)}
