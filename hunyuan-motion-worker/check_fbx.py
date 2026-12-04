@@ -11,8 +11,8 @@ from hymotion.utils.t2m_runtime import FBX_AVAILABLE
 
 def main():
     assert FBX_AVAILABLE
-    assert np.load("stats/Mean.npy").shape == (1, 201)
-    assert np.load("stats/Std.npy").shape == (1, 201)
+    assert np.load("stats/Mean.npy").shape == (201,)
+    assert np.load("stats/Std.npy").shape == (201,)
     WoodenMesh()
 
     frame_count = 30
