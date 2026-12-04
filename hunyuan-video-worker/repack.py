@@ -6,7 +6,10 @@ import subprocess
 
 from PIL import Image
 
-from sprites import BACKGROUND_MODES, LOOP_MODES, SOURCE_FPS, process_frames
+from sprites import (
+    BACKGROUND_MODES, LAYOUTS, LOOP_MODES, PIVOTS, SOURCE_FPS,
+    pack_sheet, process_frames, remove_background, sample_frames,
+)
 
 MAX_FRAMES = 121
 
@@ -40,20 +43,55 @@ def decode_video(path):
             for i in range(0, len(pixels), frame_bytes)]
 
 
+def recorded_cycle(frames, atlas):
+    try:
+        meta = atlas["meta"]
+        loop = meta["loop"]
+        fps = loop.get("cycle_source_fps", meta["fps"])
+        start = loop["source_start_index"]
+        end = loop["source_end_index_exclusive"]
+        if loop["method"] != "cycle" or any(type(value) is not int for value in (fps, start, end)):
+            raise ValueError
+        if not 6 <= fps <= SOURCE_FPS or not 0 <= start < end:
+            raise ValueError
+        first_frame = round(start * SOURCE_FPS / fps)
+        end_frame = round(end * SOURCE_FPS / fps)
+        if end_frame >= len(frames):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("The atlas must record a detected cycle from this source video.") from exc
+    return frames[first_frame:end_frame + 1], {**loop, "cycle_source_fps": fps}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("video", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--background", choices=BACKGROUND_MODES, required=True)
-    parser.add_argument("--loop", choices=LOOP_MODES, default="auto")
+    loop_arg = parser.add_mutually_exclusive_group()
+    loop_arg.add_argument("--loop", choices=LOOP_MODES, default="auto")
+    loop_arg.add_argument("--cycle-from-atlas", type=Path, help="reuse a detected cycle from the matching source atlas")
     parser.add_argument("--fps", type=int, default=12, choices=range(6, 25), metavar="6–24")
     parser.add_argument("--sprite-size", type=int, default=192, choices=range(32, 513), metavar="32–512")
-    parser.add_argument("--columns", type=int, choices=range(1, 33), metavar="1–32")
+    layout_arg = parser.add_mutually_exclusive_group()
+    layout_arg.add_argument("--columns", type=int, choices=range(1, 33), metavar="1–32")
+    layout_arg.add_argument("--layout", choices=LAYOUTS, default="auto")
+    parser.add_argument("--output-frames", type=int, choices=range(1, 65), metavar="1–64")
+    parser.add_argument("--pivot-mode", choices=PIVOTS, default="ground")
     args = parser.parse_args()
+    atlas_options = {"layout": args.layout, "output_frames": args.output_frames, "pivot_mode": args.pivot_mode}
 
     try:
         frames = decode_video(args.video)
-        png, atlas = process_frames(frames, args.fps, args.sprite_size, args.columns, args.background, args.loop)
+        if args.cycle_from_atlas:
+            original = json.loads(args.cycle_from_atlas.read_text(encoding="utf-8"))
+            cycle, loop = recorded_cycle(frames, original)
+            sprites = remove_background(sample_frames(cycle, args.fps), args.background)
+            png, atlas = pack_sheet(sprites, args.fps, args.sprite_size, args.columns, loop, **atlas_options)
+        else:
+            png, atlas = process_frames(
+                frames, args.fps, args.sprite_size, args.columns, args.background, args.loop, **atlas_options,
+            )
         args.output.mkdir(parents=True, exist_ok=False)
         (args.output / "sprites.png").write_bytes(png)
         (args.output / "sprites.json").write_text(json.dumps(atlas, indent=2) + "\n", encoding="utf-8")

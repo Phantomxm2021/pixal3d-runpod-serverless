@@ -17,7 +17,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from sprites import BACKGROUND_MODES, LOOP_MODES, SOURCE_FPS, process_frames
+from sprites import BACKGROUND_MODES, LAYOUTS, LOOP_MODES, PIVOTS, SOURCE_FPS, process_frames
 
 MODEL = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v_step_distilled"
 REVISION = "854c04a4c8a53d990b418c7478f0802c0fc8c726"
@@ -38,9 +38,13 @@ class Options:
     fps: int
     sprite_size: int
     columns: int | None
+    layout: str
+    output_frames: int | None
+    pivot_mode: str
     background: str
     loop: str
     include_video: bool
+    include_bundle: bool
     seed: int
 
 
@@ -52,6 +56,9 @@ def option(data, name, default, kind, valid):
 
 
 def parse_options(data):
+    layout = option(data, "layout", "auto", str, lambda x: x in LAYOUTS)
+    if layout == "horizontal" and "columns" in data:
+        raise ValueError("Use either layout=horizontal or columns.")
     return Options(
         prompt=option(data, "prompt", DEFAULT_PROMPT, str, lambda x: 0 < len(x.strip()) <= 1000).strip(),
         steps=option(data, "steps", 8, int, lambda x: x in (4, 8, 12)),
@@ -59,9 +66,13 @@ def parse_options(data):
         fps=option(data, "fps", 12, int, lambda x: 6 <= x <= 24),
         sprite_size=option(data, "sprite_size", 192, int, lambda x: 32 <= x <= 512),
         columns=option(data, "columns", None, int, lambda x: 1 <= x <= 32) if "columns" in data else None,
+        layout=layout,
+        output_frames=option(data, "output_frames", None, int, lambda x: 1 <= x <= 64) if "output_frames" in data else None,
+        pivot_mode=option(data, "pivot_mode", "ground", str, lambda x: x in PIVOTS),
         background=option(data, "background", "auto", str, lambda x: x == "auto" or x in BACKGROUND_MODES),
         loop=option(data, "loop", "auto", str, lambda x: x in LOOP_MODES),
         include_video=option(data, "include_video", False, bool, lambda x: True),
+        include_bundle=option(data, "include_bundle", False, bool, lambda x: True),
         seed=option(data, "seed", secrets.randbits(32), int, lambda x: 0 <= x < 2**32),
     )
 
@@ -171,29 +182,36 @@ def encode_video(frames):
 @lru_cache(maxsize=1)
 def object_store():
     import boto3
+    from botocore.config import Config
 
-    return boto3.client("s3", endpoint_url=os.getenv("HY_VIDEO_OUTPUT_ENDPOINT_URL"))
+    endpoint = os.getenv("HY_VIDEO_OUTPUT_ENDPOINT_URL")
+    config = Config(signature_version="s3v4", s3={"addressing_style": "path"}) if endpoint else None
+    return boto3.client("s3", endpoint_url=endpoint, config=config)
 
 
-def deliver(png, atlas, video, bucket, job_id):
+def deliver(png, atlas, video, bucket, job_id, include_bundle=False):
     if bucket:
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as package:
-            package.writestr("sprites.png", png)
-            package.writestr("sprites.json", json.dumps(atlas, ensure_ascii=False))
-            if video is not None:
-                package.writestr("source.mp4", video)
-        body = archive.getvalue()
-        key = f"hunyuan-video/{job_id}.zip"
+        manifest = json.dumps(atlas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        artifacts = [("sprites_png_url", "sprites.png", png, "image/png")]
+        if video is not None:
+            artifacts.append(("video_mp4_url", "source.mp4", video, "video/mp4"))
+        artifacts.append(("atlas_url", "sprites.json", manifest, "application/json"))
+        prefix = f"hunyuan-video/{job_id}/"
         s3 = object_store()
-        s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/zip")
-        return {
-            "bundle_url": s3.generate_presigned_url(
-                "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=URL_LIFETIME,
-            ),
-            "bundle_bytes": len(body),
-            "url_expires_in_seconds": URL_LIFETIME,
-        }
+        result = {"storage_prefix": prefix, "url_expires_in_seconds": URL_LIFETIME}
+        if include_bundle:
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as package:
+                for _, filename, body, _ in artifacts:
+                    package.writestr(filename, body)
+            bundle = archive.getvalue()
+            artifacts.append(("bundle_url", "sprites.zip", bundle, "application/zip"))
+            result["bundle_bytes"] = len(bundle)
+        for field, filename, body, content_type in artifacts:
+            params = {"Bucket": bucket, "Key": prefix + filename}
+            s3.put_object(**params, Body=body, ContentType=content_type)
+            result[field] = s3.generate_presigned_url("get_object", Params=params, ExpiresIn=URL_LIFETIME)
+        return result
 
     if len(png) + len(video or b"") > MAX_INLINE_BYTES:
         raise ValueError("Result exceeds 7 MB. Reduce sprite_size or FPS, omit the video, or configure object storage.")
@@ -204,11 +222,14 @@ def deliver(png, atlas, video, bucket, job_id):
 
 
 def handler(job):
+    bucket = os.getenv("HY_VIDEO_OUTPUT_BUCKET")
     try:
         inputs = job.get("input")
         if not isinstance(inputs, dict):
             raise ValueError("Expected a JSON input object.")
         options = parse_options(inputs)
+        if options.include_bundle and not bucket:
+            raise ValueError("include_bundle requires object storage.")
         image, background = prepare_reference(decode_image(inputs.get("image_base64")), options.background)
     except ValueError as exc:
         return {"error": str(exc)}
@@ -220,14 +241,14 @@ def handler(job):
 
         png, atlas = process_frames(
             frames, options.fps, options.sprite_size, options.columns, background, options.loop,
+            layout=options.layout, output_frames=options.output_frames, pivot_mode=options.pivot_mode,
         )
         meta = atlas["meta"]
         video = encode_video(frames) if options.include_video else None
         processed = time.monotonic()
 
-        bucket = os.getenv("HY_VIDEO_OUTPUT_BUCKET")
         job_id = job.get("id") or secrets.token_hex(16)
-        result = deliver(png, atlas, video, bucket, job_id)
+        result = deliver(png, atlas, video, bucket, job_id, include_bundle=options.include_bundle)
         return {
             **result,
             "model": "HunyuanVideo-1.5-480p-I2V-Step-Distilled",
@@ -237,13 +258,16 @@ def handler(job):
             "seed": options.seed,
             "background": background,
             "frame_count": meta["frame_count"],
-            "fps": options.fps,
+            "fps": meta["fps"],
+            "duration_ms": meta["duration_ms"],
+            "layout": meta["layout"],
             "loop": meta["loop"],
             "source_frame_count": len(frames),
             "source_fps": SOURCE_FPS,
             "generation_ms": round((generated - start) * 1000),
             **generation_timing,
             "postprocess_ms": round((processed - generated) * 1000),
+            "delivery_ms": round((time.monotonic() - processed) * 1000),
         }
     except ValueError as exc:
         return {"error": str(exc)}

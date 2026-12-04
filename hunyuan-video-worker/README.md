@@ -7,9 +7,9 @@ RunPod 的异步 Queue Worker。上传一张图，生成 480p 视频，按指定
 ## 部署
 
 1. 在 RunPod Serverless 新建 GitHub Queue Endpoint。选此分支，Dockerfile 使用 `/hunyuan-video-worker/Dockerfile`，构建上下文使用仓库根目录。
-2. 在许可覆盖的数据中心使用单卡 48 GB GPU，建议 A40、L40 或 L40S。Active workers 设为 0，最大 worker 数设为 1，Idle timeout 设为 5 秒，Execution timeout 设为 900 秒。
+2. 在许可覆盖的数据中心使用单卡 48 GB GPU。Active workers 设为 0，最大 worker 数初始设为 1，Idle timeout 在连续提交场景下设为 30 秒，Execution timeout 设为 900 秒。根据排队时间和请求间隔调整 worker 数与空闲时间。
 3. 在 **Model** 处填写 `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v_step_distilled`。模型文件约 35 GB，Worker 优先从 RunPod 模型缓存读固定版本。缓存未命中时会使用本地磁盘下载，配置至少 60 GB Container Disk。
-4. 默认直接在响应里返回 PNG 和 JSON。落盘交付可配置私有 S3 或 R2，Worker 会返回一小时有效的 ZIP 下载地址。
+4. 配置私有 R2 或兼容 S3 后，Worker 返回一小时有效的独立 PNG 和 JSON 下载地址。未配置对象存储时返回内联 PNG 和 JSON。
 
 | 环境变量 | 对象存储配置 |
 | --- | --- |
@@ -18,7 +18,7 @@ RunPod 的异步 Queue Worker。上传一张图，生成 480p 视频，按指定
 | `AWS_DEFAULT_REGION` | 桶所在 AWS 区域。R2 填 `auto` |
 | `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` | 使用 RunPod Secret 引用桶的读写凭据 |
 
-ZIP 内含 `sprites.png`、`sprites.json` 和可选的 `source.mp4`。对象位于 `hunyuan-video/` 前缀下，保留期限可通过桶的生命周期规则管理。
+对象按任务写入 `hunyuan-video/<job-id>/`，包括 `sprites.png`、`sprites.json` 和按需生成的 `source.mp4`、`sprites.zip`。ZIP 内含该任务的 PNG、JSON 和已请求的 MP4。对象保留期限可通过桶的生命周期规则管理。
 
 ## 调用
 
@@ -58,32 +58,39 @@ curl -fsS "https://api.runpod.ai/v2/$RUNPOD_ENDPOINT_ID/status/$JOB_ID" \
 | `prompt` | 待机动作 | 动作描述，最多 1,000 字符 |
 | `steps` | 8 | 可选 4、8 或 12，均使用 Step Distilled |
 | `video_frames` | 49 | 支持 33、49、73、97、121，分别约 1.33、2、3、4、5 秒 |
-| `fps` | 12 | 图集播放帧率，6–24 的整数 |
+| `fps` | 12 | 抽帧帧率，6–24 的整数。指定 `output_frames` 时，输出播放帧率根据实际周期换算 |
 | `sprite_size` | 192 | 单帧最长边上限，32–512 px |
 | `columns` | 自动 | 可选 1–32 列，图集每边最多 4096 px |
+| `layout` | `auto` | `horizontal` 输出单行等大帧格，不与 `columns` 同时使用 |
+| `output_frames` | 自动 | 1–64。循环修复后取指定帧数，并保留选中动画的时长。横向布局受图集宽度上限限制 |
+| `pivot_mode` | `ground` | `ground` 使用统一底部轴心，`center` 使用统一中心轴心 |
 | `background` | `auto` | 透明源图自动使用绿幕，其他源图使用 IS-Net 主体分割。可显式使用 `subject`、`green`、`black`、`none` |
 | `loop` | `auto` | 按前景和运动方向寻找完整周期，找不到时保留顺序。`cycle` 强制尝试找周期。`idle` 在没有匹配周期时可改用往返。还支持 `crossfade`、`pingpong` 和 `none` |
 | `include_video` | `false` | 返回原始生成视频，H.264，24 FPS |
+| `include_bundle` | `false` | 额外生成 ZIP，需配置对象存储 |
 | `seed` | 随机 | 0 至 4294967295 的整数 |
 
 `black` 适用于黑底的发光、火焰和粒子。黑色造型细节建议使用 `subject` 或 `green`。带绿色前景的透明图指定 `subject`，以保留该颜色。走跑可用 `cycle`，呼吸和摆动可用 `idle`，单次攻击和爆发特效用 `none`。`loop.closed` 表示是否生成了循环，有 `reason` 时可用于诊断自动选择。`idle` 的往返结果在未指定 `columns` 时复用反向帧的纹理位置，动画顺序以 JSON 为准。旧版淡化可显式设为 `crossfade`，仍可能出现重影。
 
 ## 读取图集
 
-默认响应包含 `output.sprites_png_base64` 和 `output.atlas`。配置对象存储后读取 `output.bundle_url`。返回 `frame_count`、`fps`、实际抠图方式、循环方式、种子与各阶段耗时。内联模式下 PNG 和可选 MP4 的合计上限是 7 MB。
+配置 R2 后读取 `output.sprites_png_url` 和 `output.atlas_url`。`include_video` 和 `include_bundle` 分别增加 `video_mp4_url` 和 `bundle_url`。未配置对象存储时读取 `output.sprites_png_base64` 和 `output.atlas`，PNG 和可选 MP4 的合计上限是 7 MB。输出包含 `frame_count`、`duration_ms`、`fps`、`layout`、实际抠图方式、循环方式、种子与各阶段耗时。
 
-`model_load_ms` 记录首次初始化模型的时间，`inference_ms` 记录视频推理，`postprocess_ms` 包含图集和可选 MP4 编码。RunPod 返回的 `delayTime` 是端到端体验中的排队与启动时间，估算费用时应使用 Worker 实际计费时间。
+`model_load_ms` 记录首次初始化模型的时间，`inference_ms` 记录视频推理，`postprocess_ms` 包含图集和可选 MP4 编码，`delivery_ms` 记录交付用时。RunPod 返回的 `delayTime` 是端到端体验中的排队与启动时间，估算费用时应使用 Worker 实际计费时间。
 
-图集 JSON 使用 TexturePacker JSON Hash 布局。`animations.animation` 提供顺序，`frames` 的 `frame` 是图集中不含边距的像素矩形，`duration` 为毫秒。所有帧使用同一个裁剪区和轴心，因此播放时可复用同一位置。若 RunPod 报告 `FAILED`，使用响应的 `error` 诊断输入或检查 Worker 日志。
+图集 JSON 使用 TexturePacker JSON Hash 布局。`animations.animation` 提供顺序，`frames` 的 `frame` 是图集中不含边距的像素矩形，`duration` 为毫秒。所有帧使用同一个裁剪区和轴心，因此播放时可复用同一位置。横向 8 帧可用 `"layout": "horizontal", "output_frames": 8`。按 JSON 中的矩形切图可避开每格的透明边距。若响应包含 `error`，可检查输入或 Worker 日志。
 
 ## 在 CPU 上重打包
 
 首次请求带 `include_video: true` 并保存 MP4。之后可以在安装了 FFmpeg、NumPy 和 Pillow 的机器上调整帧率、图集大小和循环策略，复用同一次视频生成。
 
 ```sh
-python3 repack.py source.mp4 --background green --loop idle --fps 12 --output ./knight-idle
+python3 repack.py source.mp4 --background green --loop idle --fps 12 \
+  --layout horizontal --output-frames 8 --output ./knight-idle
 ```
 
 输出目录须为新目录。`subject` 模式还需要 ONNX Runtime，并通过 `HY_VIDEO_MASK_MODEL` 提供 IS-Net 权重路径，文件来源和校验值见 Dockerfile。MP4 是有损编码，边缘像素可能与首次从模型内存帧生成的 PNG 略有差异。
+
+保存同一个请求的 `output.atlas` 为 JSON 后，可用 `--cycle-from-atlas sprites.json` 沿用原始周期边界。压缩后的 MP4 有时会改变重新检测的结果，此选项可以在修改帧率、尺寸或抠图方式时保留原始周期。
 
 Powered by Tencent HY. [Tencent HunyuanVideo 1.5 Community License](https://huggingface.co/tencent/HunyuanVideo-1.5/blob/main/LICENSE)

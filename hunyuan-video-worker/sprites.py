@@ -5,12 +5,14 @@ import os
 from functools import lru_cache
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 SOURCE_FPS = 24
 PADDING = 2
 LOOP_MODES = ("auto", "cycle", "idle", "crossfade", "pingpong", "none")
 BACKGROUND_MODES = ("subject", "green", "black", "none")
+LAYOUTS = ("auto", "horizontal")
+PIVOTS = ("ground", "center")
 
 
 def sample_frames(frames, fps, include_endpoint=False):
@@ -66,7 +68,11 @@ def remove_background(frames, mode):
             other_channels = np.maximum(rgb[:, :, 0], rgb[:, :, 2])
             spill = rgb[:, :, 1] - other_channels
             alpha = 1 - np.clip((spill - 0.07) / 0.27, 0, 1)
-            rgb[:, :, 1] -= np.maximum(spill, 0) * (1 - alpha)
+            # Despill at the silhouette, including opaque pixels touching
+            # transparency. Preserve intended greens inside the foreground.
+            matte = Image.fromarray(np.rint(alpha * 255).astype(np.uint8))
+            edge = 1 - np.asarray(matte.filter(ImageFilter.MinFilter(3)), dtype=np.float32) / 255
+            rgb[:, :, 1] -= np.maximum(spill, 0) * edge
         rgba = np.dstack((rgb, alpha))
         rgba[alpha == 0] = 0
         results.append(Image.fromarray(np.rint(rgba.clip(0, 1) * 255).astype(np.uint8)))
@@ -166,7 +172,10 @@ def foreground_bounds(frames):
     return bounds
 
 
-def pack_sheet(frames, fps, sprite_size, requested_columns, loop, reuse_reversed_frames=False):
+def pack_sheet(
+    frames, fps, sprite_size, requested_columns, loop, reuse_reversed_frames=False, *,
+    layout="auto", output_frames=None, pivot_mode="ground",
+):
     bounds = foreground_bounds(frames)
     if bounds is None:
         raise ValueError("No foreground detected. Try a different background mode or input image.")
@@ -179,9 +188,21 @@ def pack_sheet(frames, fps, sprite_size, requested_columns, loop, reuse_reversed
     width = max(1, round((right - left) * scale))
     height = max(1, round((bottom - top) * scale))
     stride_x, stride_y = width + PADDING * 2, height + PADDING * 2
+    duration_ms = 1000 * len(frames) / fps
+    source_fps = fps
+    if output_frames is not None:
+        if loop.get("closed") or output_frames == 1:
+            sample_interval = len(frames) / output_frames
+        else:
+            sample_interval = (len(frames) - 1) / (output_frames - 1)
+        samples = [min(len(frames) - 1, round(index * sample_interval)) for index in range(output_frames)]
+        frames = [frames[index] for index in samples]
+        if loop["method"] == "cycle" and "cycle_source_fps" not in loop:
+            loop = {**loop, "cycle_source_fps": source_fps}
+        fps = round(1000 * len(frames) / duration_ms, 6)
     tiles = frames
     frame_slots = range(len(frames))
-    if reuse_reversed_frames:
+    if reuse_reversed_frames and layout != "horizontal":
         tiles = list({id(frame): frame for frame in frames}.values())
         slots = {id(frame): index for index, frame in enumerate(tiles)}
         frame_slots = [slots[id(frame)] for frame in frames]
@@ -190,15 +211,22 @@ def pack_sheet(frames, fps, sprite_size, requested_columns, loop, reuse_reversed
     min_columns = math.ceil(count / max_rows)
     if min_columns > max_columns:
         raise ValueError("Atlas exceeds 4096 pixels per side. Reduce sprite size or FPS.")
-    columns = requested_columns or max(min_columns, min(max_columns, round(math.sqrt(count * stride_y / stride_x))))
-    columns = min(count, columns)
+    if layout == "horizontal":
+        if count > max_columns:
+            raise ValueError("Horizontal atlas exceeds 4096 pixels. Reduce output_frames or sprite_size.")
+        columns = count
+    else:
+        columns = requested_columns or max(min_columns, min(max_columns, round(math.sqrt(count * stride_y / stride_x))))
+        columns = min(count, columns)
     if not min_columns <= columns <= max_columns:
         raise ValueError("Atlas exceeds 4096 pixels per side with these columns.")
     rows = math.ceil(count / columns)
     sheet = Image.new("RGBA", (columns * stride_x, rows * stride_y))
     # Keep the source canvas's bottom center as the anchor unless trimming
     # removes it, in which case use the nearest location inside the crop.
-    pivot = {"x": min(1.0, max(0.0, (source_width / 2 - left) / (right - left))), "y": 1.0}
+    pivot = {"x": 0.5, "y": 0.5} if pivot_mode == "center" else {
+        "x": min(1.0, max(0.0, (source_width / 2 - left) / (right - left))), "y": 1.0,
+    }
     for slot, frame in enumerate(tiles):
         x = (slot % columns) * stride_x + PADDING
         y = (slot // columns) * stride_y + PADDING
@@ -217,7 +245,7 @@ def pack_sheet(frames, fps, sprite_size, requested_columns, loop, reuse_reversed
             "spriteSourceSize": {"x": 0, "y": 0, "w": width, "h": height},
             "sourceSize": {"w": width, "h": height},
             "pivot": pivot,
-            "duration": round((index + 1) * 1000 / fps) - round(index * 1000 / fps),
+            "duration": round((index + 1) * duration_ms / len(frames)) - round(index * duration_ms / len(frames)),
         }
 
     output = io.BytesIO()
@@ -233,6 +261,10 @@ def pack_sheet(frames, fps, sprite_size, requested_columns, loop, reuse_reversed
             "frame_count": len(records),
             "unique_frame_count": len(tiles),
             "fps": fps,
+            "duration_ms": round(duration_ms),
+            "layout": layout,
+            "pivot_mode": pivot_mode,
+            "cell_size": {"w": stride_x, "h": stride_y},
             "columns": columns,
             "rows": rows,
             "padding": PADDING,
@@ -242,7 +274,10 @@ def pack_sheet(frames, fps, sprite_size, requested_columns, loop, reuse_reversed
     }
 
 
-def process_frames(frames, fps, sprite_size, columns, background, loop_mode):
+def process_frames(
+    frames, fps, sprite_size, columns, background, loop_mode, *,
+    layout="auto", output_frames=None, pivot_mode="ground",
+):
     include_endpoint = loop_mode in ("auto", "cycle", "idle")
     samples = sample_frames(frames, fps, include_endpoint=include_endpoint)
     foregrounds = remove_background(samples, background)
@@ -253,4 +288,7 @@ def process_frames(frames, fps, sprite_size, columns, background, loop_mode):
             repaired, loop = repair_loop(repaired, "pingpong", fps)
             loop["reason"] = "no_matching_cycle"
     reuse = loop_mode == "idle" and loop["method"] == "pingpong" and columns is None
-    return pack_sheet(repaired, fps, sprite_size, columns, loop, reuse_reversed_frames=reuse)
+    return pack_sheet(
+        repaired, fps, sprite_size, columns, loop, reuse_reversed_frames=reuse,
+        layout=layout, output_frames=output_frames, pivot_mode=pivot_mode,
+    )
