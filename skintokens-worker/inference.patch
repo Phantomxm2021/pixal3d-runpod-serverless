@@ -1,0 +1,63 @@
+diff --git a/src/model/skin_vae_model.py b/src/model/skin_vae_model.py
+index a2b4e88..5f14664 100755
+--- a/src/model/skin_vae_model.py
++++ b/src/model/skin_vae_model.py
+@@ -18,8 +17,0 @@ from .skin_vae.autoencoders import SkinFSQCVAEModel
+-try:
+-    from flash_attn_interface import flash_attn_func # type: ignore
+-except Exception as e:
+-    from flash_attn.flash_attn_interface import flash_attn_func as _flash_attn_func
+-    def flash_attn_func(*args, **kwargs):
+-        res = _flash_attn_func(*args, **kwargs)
+-        return res, None
+-
+@@ -47,2 +39,4 @@ class Perceiver(nn.Module):
+-        hidden_states, _ = flash_attn_func(q, k, v)
+-        hidden_states = hidden_states.view(B, -1, self.num_heads * self.head_dim) # type: ignore
++        hidden_states = F.scaled_dot_product_attention(
++            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
++        ).transpose(1, 2)
++        hidden_states = hidden_states.reshape(B, -1, self.num_heads * self.head_dim) # type: ignore
+diff --git a/src/model/tokenrig.py b/src/model/tokenrig.py
+index ab35e3f..5c0cf33 100755
+--- a/src/model/tokenrig.py
++++ b/src/model/tokenrig.py
+@@ -25,8 +24,0 @@ from ..tokenizer.parse import get_tokenizer
+-try:
+-    from flash_attn_interface import flash_attn_func # type: ignore
+-except Exception as e:
+-    from flash_attn.flash_attn_interface import flash_attn_func as _flash_attn_func
+-    def flash_attn_func(*args, **kwargs):
+-        res = _flash_attn_func(*args, **kwargs)
+-        return res, None
+-
+@@ -40 +32 @@ class VocabSwitchingLogitsProcessor(LogitsProcessor):
+-        self.init = init
++        self.init = init.detach().cpu().numpy()
+@@ -43,2 +35,3 @@ class VocabSwitchingLogitsProcessor(LogitsProcessor):
+-        # input_ids shape: (batch_size, seq_len)
+-        for batch_idx, sequence in enumerate(input_ids):
++        # The tokenizer is CPU-side. Copy all beam sequences once per step.
++        for batch_idx, generated in enumerate(input_ids.detach().cpu().numpy()):
++            sequence = np.concatenate((self.init, generated))
+@@ -46,8 +39,3 @@ class VocabSwitchingLogitsProcessor(LogitsProcessor):
+-            sequence = torch.cat([self.init, sequence])
+-            length = len(sequence)
+-            if self.switch_token_id in sequence:
+-                mask[self.switch_token_id:] = 0
+-                where = torch.where(sequence == self.switch_token_id)[0][:1]
+-                J = self.tokenizer.bones_in_sequence(ids=sequence.detach().cpu().numpy())
+-                if (length-where) == J*self.tokens_per_skin:
+-                    mask[:] = float('-inf')
++            switches = np.flatnonzero(sequence == self.switch_token_id)
++            if switches.size:
++                if len(sequence) - switches[0] == self.tokenizer.bones_in_sequence(sequence) * self.tokens_per_skin:
+@@ -55,0 +44 @@ class VocabSwitchingLogitsProcessor(LogitsProcessor):
++                    mask[self.switch_token_id:] = 0
+@@ -58,2 +47 @@ class VocabSwitchingLogitsProcessor(LogitsProcessor):
+-                tokens = self.tokenizer.next_posible_token(ids=sequence.detach().cpu().numpy())
+-                mask[tokens] = 0
++                mask[self.tokenizer.next_posible_token(ids=sequence)] = 0
+@@ -109 +97 @@ class TokenRig(ModelSpec):
+-        self.transformer = AutoModelForCausalLM.from_config(config=llm_config, attn_implementation="flash_attention_2").to(torch.bfloat16)
++        self.transformer = AutoModelForCausalLM.from_config(config=llm_config, attn_implementation="sdpa").to(torch.bfloat16)

@@ -1,0 +1,14 @@
+addict==2.4.0
+boto3==1.44.17
+bpy==4.3.0
+diffusers==0.35.2
+einops==0.8.1
+huggingface_hub==0.36.0
+lightning==2.5.5
+numpy==1.26.4
+omegaconf==2.3.0
+python-box==7.3.2
+runpod==2.4.1
+scipy==1.15.3
+transformers==4.57.6
+trimesh==4.8.3
