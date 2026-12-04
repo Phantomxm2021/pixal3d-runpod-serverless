@@ -7,7 +7,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends git libgomp1 \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg git libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git init /opt/stable-audio \
