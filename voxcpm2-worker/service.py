@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 from collections import OrderedDict
 from contextlib import aclosing
 from hashlib import sha256
@@ -35,6 +34,7 @@ Direction = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180, pattern=r"^[^()\r\n]+$")
 ]
 Seed = Annotated[int, Field(ge=0, le=2**32 - 1, strict=True)]
+AudioBase64 = Annotated[str, StringConstraints(min_length=1, max_length=MAX_INLINE_BYTES * 4 // 3)]
 ReferenceFormat = Literal["wav", "flac", "mp3"]
 REFERENCE_MIME = {"wav": "audio/wav", "flac": "audio/flac", "mp3": "audio/mpeg"}
 
@@ -61,18 +61,36 @@ class Speech(Performance):
     clone_mode: Literal["style", "continuation"] = "style"
 
     @model_validator(mode="after")
-    def continuation_requires_voice_and_no_direction(self):
-        if self.clone_mode == "continuation" and (not self.voice_id or self.emotion or self.instruction):
-            raise ValueError("Continuation requires a voice with a transcript and preserves its performance")
+    def continuation_preserves_performance(self):
+        if self.clone_mode == "continuation" and (self.emotion or self.instruction):
+            raise ValueError("Use style mode to set emotion or instruction")
         return self
 
 
 class Generate(Speech):
     action: Literal["generate"]
+    audio_base64: AudioBase64 | None = None
+    transcript: Text | None = None
+
+    @model_validator(mode="after")
+    def validate_reference(self):
+        if self.audio_base64 and self.voice_id:
+            raise ValueError("Provide audio_base64 or voice_id")
+        if self.transcript and not self.audio_base64:
+            raise ValueError("transcript requires audio_base64")
+        if self.clone_mode == "continuation" and not (self.voice_id or self.transcript):
+            raise ValueError("Continuation requires voice_id or audio_base64 with its transcript")
+        return self
 
 
 class Line(Speech):
     line_id: Name
+
+    @model_validator(mode="after")
+    def continuation_requires_voice(self):
+        if self.clone_mode == "continuation" and not self.voice_id:
+            raise ValueError("Continuation requires voice_id")
+        return self
 
 
 class Batch(Request):
@@ -100,7 +118,7 @@ class Reference(Request):
     reference_key: Annotated[str, StringConstraints(
         pattern=rf"^{PREFIX}/incoming/[0-9a-f]{{32}}\.(wav|mp3|flac)$"
     )] | None = None
-    audio_base64: Annotated[str, StringConstraints(max_length=MAX_INLINE_BYTES * 4 // 3)] | None = None
+    audio_base64: AudioBase64 | None = None
     transcript: Text | None = None
 
     @model_validator(mode="after")
@@ -178,6 +196,14 @@ def normalize_reference(data):
         raise JobError("Reference duration must be between 1 and 30 seconds")
     audio, duration = encode_waveform([samples.mean(axis=1)], rate)
     return audio, duration, rate
+
+
+def decode_inline_reference(encoded):
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError as exc:
+        raise JobError("audio_base64 is invalid") from exc
+    return normalize_reference(data)
 
 
 class Storage:
@@ -301,16 +327,15 @@ class Engine:
         async with self.slots:
             return await self.server.encode_latents(waveform, "wav")
 
-    async def generate(self, text, performance, seed, voice=None, *, description=None):
+    async def generate(self, text, performance, seed, *, latents=None, transcript=None, description=None):
         cold = await self.ready()
         direction = "，".join(filter(None, (description, performance.instruction, performance.emotion)))
         kwargs = {}
-        if voice is not None:
-            latents = base64.b64decode(voice["latents"])
+        if latents is not None:
             if performance.clone_mode == "continuation":
-                if not voice["transcript"]:
+                if not transcript:
                     raise JobError("This voice has no transcript for continuation")
-                kwargs = {"prompt_latents": latents, "prompt_text": voice["transcript"]}
+                kwargs = {"prompt_latents": latents, "prompt_text": transcript}
             else:
                 kwargs = {"ref_audio_latents": latents}
         async with self.slots:
@@ -395,13 +420,10 @@ class Service:
             transcript, kind, rate = request.audition_text, "original", SAMPLE_RATE
         else:
             if request.audio_base64:
-                try:
-                    data = base64.b64decode(request.audio_base64, validate=True)
-                except (ValueError, binascii.Error) as exc:
-                    raise JobError("audio_base64 is invalid") from exc
+                audio, duration, rate = await asyncio.to_thread(decode_inline_reference, request.audio_base64)
             else:
                 data = await asyncio.to_thread(self.storage.read, request.reference_key, MAX_REFERENCE_BYTES)
-            audio, duration, rate = await asyncio.to_thread(normalize_reference, data)
+                audio, duration, rate = await asyncio.to_thread(normalize_reference, data)
             transcript, kind = request.transcript, "reference"
         latents = await self.engine.latents(audio)
         key = f"{PREFIX}/voices/{voice_id}/{sha256(audio).hexdigest()[:24]}.wav"
@@ -429,9 +451,28 @@ class Service:
         return {**self.voice_output(record), "timing": timing}
 
     async def speech(self, request, key):
-        voice = await self.voice(request.voice_id) if request.voice_id else None
+        latents = transcript = None
+        reference_encode_ms = None
+        loaded_for_reference = False
+        if isinstance(request, Generate) and request.audio_base64:
+            reference_audio, _, _ = await asyncio.to_thread(decode_inline_reference, request.audio_base64)
+            loaded_for_reference = await self.engine.ready()
+            started = perf_counter()
+            latents = await self.engine.latents(reference_audio)
+            reference_encode_ms = elapsed_ms(started)
+            transcript = request.transcript
+        elif request.voice_id:
+            voice = await self.voice(request.voice_id)
+            latents = base64.b64decode(voice["latents"])
+            transcript = voice["transcript"]
         seed = request.seed if request.seed is not None else int(sha256(key.encode()).hexdigest()[:8], 16)
-        audio, duration, timing = await self.engine.generate(request.text, request, seed, voice)
+        audio, duration, timing = await self.engine.generate(
+            request.text, request, seed, latents=latents, transcript=transcript,
+        )
+        if reference_encode_ms is not None:
+            timing["reference_encode_ms"] = reference_encode_ms
+        if loaded_for_reference:
+            timing["model_load_ms"] = self.engine.load_ms
         started = perf_counter()
         await asyncio.to_thread(self.storage.write, key, audio, "audio/wav")
         timing["delivery_ms"] = elapsed_ms(started)

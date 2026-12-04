@@ -44,6 +44,25 @@ RunPod Queue Serverless worker。用自然语言设计原创角色音色，也�
 
 省略 `voice_id` 时，可用 `instruction` 指定当次声音或进行普通 TTS。情绪和表演方向接受自然语言。可选参数包括 `seed`、`cfg`（默认 2.0）和 `temperature`（默认 1.0）。每句最多 320 字符。较长段落可分成多句。
 
+### 一次上传参考人声和台词
+
+调用 `POST /v2/$RUNPOD_ENDPOINT_ID/runsync?wait=120000`，将参考录音的文件内容转成 Base64，与台词一起提交。
+
+```json
+{
+  "input": {
+    "action": "generate",
+    "audio_base64": "<WAV、MP3 或 FLAC 文件的 Base64>",
+    "text": "城门快关了，跟我来。",
+    "emotion": "压低声音，有些急切"
+  }
+}
+```
+
+支持 1–30 秒、文件原始大小最多 3 MiB。发送纯 Base64 字符串。此次参考人声用于生成当前台词，R2 保存生成的 WAV。请求状态为 `COMPLETED` 时，从 `output.audio_url` 取有效期一小时的试听链接。若排队超过同步等待时间且响应带有任务 ID，用 `/status/{id}` 查询同一个任务。
+
+默认 `style` 模式可提交 `emotion` 和 `instruction`。若要沿用参考录音的原始表现，用 `clone_mode: "continuation"` 和参考录音的逐字 `transcript`。
+
 ### 批量生成
 
 ```json
