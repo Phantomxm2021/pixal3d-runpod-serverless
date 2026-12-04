@@ -1,0 +1,251 @@
+"""RunPod queue handler for HunyuanVideo-1.5 I2V and Sprite Sheet generation."""
+import base64
+import binascii
+import io
+import json
+import logging
+import os
+import secrets
+import subprocess
+import tempfile
+import time
+import warnings
+import zipfile
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from sprites import SOURCE_FPS, pack_sheet, remove_background, repair_loop, sample_frames
+
+MODEL = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v_step_distilled"
+REVISION = "854c04a4c8a53d990b418c7478f0802c0fc8c726"
+LICENSE_URL = "https://huggingface.co/tencent/HunyuanVideo-1.5/blob/main/LICENSE"
+MAX_IMAGE_BYTES = 7_000_000
+MAX_INLINE_BYTES = 7_000_000
+URL_LIFETIME = 3600
+LOG = logging.getLogger(__name__)
+DEFAULT_PROMPT = "The subject performs a short, rhythmic idle animation and naturally returns to the starting pose."
+Image.MAX_IMAGE_PIXELS = 16_000_000
+
+
+@dataclass(frozen=True)
+class Options:
+    prompt: str
+    steps: int
+    video_frames: int
+    fps: int
+    sprite_size: int
+    columns: int | None
+    background: str
+    loop: str
+    include_video: bool
+    seed: int
+
+
+def option(data, name, default, kind, valid):
+    value = data.get(name, default)
+    if type(value) is not kind or not valid(value):
+        raise ValueError(f"Invalid {name}. See the API parameter table.")
+    return value
+
+
+def parse_options(data):
+    return Options(
+        prompt=option(data, "prompt", DEFAULT_PROMPT, str, lambda x: 0 < len(x.strip()) <= 1000).strip(),
+        steps=option(data, "steps", 8, int, lambda x: x in (8, 12)),
+        video_frames=option(data, "video_frames", 49, int, lambda x: x in (33, 49, 73, 97, 121)),
+        fps=option(data, "fps", 12, int, lambda x: 6 <= x <= 24),
+        sprite_size=option(data, "sprite_size", 192, int, lambda x: 32 <= x <= 512),
+        columns=option(data, "columns", None, int, lambda x: 1 <= x <= 32) if "columns" in data else None,
+        background=option(data, "background", "auto", str, lambda x: x in ("auto", "subject", "green", "black", "none")),
+        loop=option(data, "loop", "crossfade", str, lambda x: x in ("crossfade", "pingpong", "none")),
+        include_video=option(data, "include_video", False, bool, lambda x: True),
+        seed=option(data, "seed", secrets.randbits(32), int, lambda x: 0 <= x < 2**32),
+    )
+
+
+def decode_image(value):
+    if type(value) is not str or not value:
+        raise ValueError("image_base64 must contain one PNG, JPEG or WebP image.")
+    if value.startswith("data:"):
+        header, _, value = value.partition(",")
+        if header not in ("data:image/png;base64", "data:image/jpeg;base64", "data:image/webp;base64"):
+            raise ValueError("Unsupported image data URL.")
+    if len(value) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+        raise ValueError("Image exceeds the 7 MB limit.")
+    try:
+        raw = base64.b64decode(value, validate=True)
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError("Image exceeds the 7 MB limit.")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as image:
+                if getattr(image, "is_animated", False):
+                    raise ValueError("Upload a still image.")
+                image = ImageOps.exif_transpose(image)
+                if min(image.size) < 32 or max(image.size) / min(image.size) > 4:
+                    raise ValueError("Both sides must be at least 32 px and the aspect ratio within 4:1.")
+                image.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
+                return image.convert("RGBA")
+    except (binascii.Error, Image.DecompressionBombError, Image.DecompressionBombWarning, UnidentifiedImageError, OSError) as exc:
+        raise ValueError("Upload a valid PNG, JPEG or WebP under 7 MB and 16 megapixels.") from exc
+
+
+def prepare_reference(image, background):
+    if background == "auto":
+        background = "green" if image.getchannel("A").getextrema()[0] < 240 else "subject"
+    fill = {"green": (0, 255, 0), "black": (0, 0, 0)}.get(background, (235, 235, 235))
+    reference = Image.new("RGBA", image.size, (*fill, 255))
+    reference.alpha_composite(image)
+    return reference.convert("RGB"), background
+
+
+@lru_cache(maxsize=1)
+def pipeline():
+    import torch
+    from diffusers import HunyuanVideo15ImageToVideoPipeline
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("HunyuanVideo requires a CUDA GPU.")
+    cache = Path("/runpod-volume/huggingface-cache/hub")
+    snapshot = cache / f"models--{MODEL.replace('/', '--')}" / "snapshots" / REVISION
+    args = {"torch_dtype": torch.bfloat16, "use_safetensors": True}
+    if (snapshot / "model_index.json").is_file():
+        pipe = HunyuanVideo15ImageToVideoPipeline.from_pretrained(
+            str(snapshot), local_files_only=True, **args
+        )
+    else:
+        pipe = HunyuanVideo15ImageToVideoPipeline.from_pretrained(MODEL, revision=REVISION, **args)
+    pipe.vae.enable_tiling()
+    pipe.enable_model_cpu_offload()
+    pipe.set_progress_bar_config(disable=True)
+    return pipe
+
+
+def generate_video(image, options, background):
+    import torch
+
+    hint = {
+        "green": "Keep the solid pure green background unchanged.",
+        "black": "Keep the solid pure black background unchanged.",
+    }.get(background, "")
+    prompt = f"{options.prompt} Locked camera, stable framing, consistent subject design. {hint}".strip()
+    pipe = pipeline()
+    frames = pipe(
+        image=image,
+        prompt=prompt,
+        num_frames=options.video_frames,
+        num_inference_steps=options.steps,
+        generator=torch.Generator(device="cuda").manual_seed(options.seed),
+        output_type="pil",
+    ).frames[0]
+    if len(frames) != options.video_frames:
+        raise RuntimeError(f"Video pipeline returned {len(frames)} frames.")
+    return frames
+
+
+def encode_video(frames):
+    width, height = frames[0].size
+    with tempfile.TemporaryDirectory(prefix="hy-sprite-video-") as folder:
+        path = Path(folder) / "source.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+             "-s", f"{width}x{height}", "-r", str(SOURCE_FPS), "-i", "pipe:0",
+             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+             "-movflags", "+faststart", str(path)],
+            input=b"".join(frame.convert("RGB").tobytes() for frame in frames),
+            check=True,
+            timeout=120,
+        )
+        return path.read_bytes()
+
+
+@lru_cache(maxsize=1)
+def object_store():
+    import boto3
+
+    return boto3.client("s3", endpoint_url=os.getenv("HY_VIDEO_OUTPUT_ENDPOINT_URL"))
+
+
+def deliver(png, atlas, video, bucket, job_id):
+    if bucket:
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("sprites.png", png)
+            package.writestr("sprites.json", json.dumps(atlas, ensure_ascii=False))
+            if video is not None:
+                package.writestr("source.mp4", video)
+        body = archive.getvalue()
+        key = f"hunyuan-video/{job_id}.zip"
+        s3 = object_store()
+        s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/zip")
+        return {
+            "bundle_url": s3.generate_presigned_url(
+                "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=URL_LIFETIME,
+            ),
+            "bundle_bytes": len(body),
+            "url_expires_in_seconds": URL_LIFETIME,
+        }
+
+    if len(png) + len(video or b"") > MAX_INLINE_BYTES:
+        raise ValueError("Result exceeds 7 MB. Reduce sprite_size or FPS, omit the video, or configure object storage.")
+    result = {"sprites_png_base64": base64.b64encode(png).decode("ascii"), "atlas": atlas}
+    if video is not None:
+        result["video_mp4_base64"] = base64.b64encode(video).decode("ascii")
+    return result
+
+
+def handler(job):
+    try:
+        inputs = job.get("input")
+        if not isinstance(inputs, dict):
+            raise ValueError("Expected a JSON input object.")
+        options = parse_options(inputs)
+        image, background = prepare_reference(decode_image(inputs.get("image_base64")), options.background)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+    try:
+        start = time.monotonic()
+        frames = generate_video(image, options, background)
+        generated = time.monotonic()
+
+        samples = sample_frames(frames, options.fps)
+        foregrounds = remove_background(samples, background)
+        repaired, loop = repair_loop(foregrounds, options.loop)
+        png, atlas = pack_sheet(repaired, options.fps, options.sprite_size, options.columns, loop)
+        video = encode_video(frames) if options.include_video else None
+        processed = time.monotonic()
+
+        bucket = os.getenv("HY_VIDEO_OUTPUT_BUCKET")
+        job_id = job.get("id") or secrets.token_hex(16)
+        result = deliver(png, atlas, video, bucket, job_id)
+        return {
+            **result,
+            "model": "HunyuanVideo-1.5-480p-I2V-Step-Distilled",
+            "attribution": "Powered by Tencent HY",
+            "license_url": LICENSE_URL,
+            "steps": options.steps,
+            "seed": options.seed,
+            "background": background,
+            "frame_count": len(repaired),
+            "fps": options.fps,
+            "loop": loop,
+            "source_frame_count": len(frames),
+            "source_fps": SOURCE_FPS,
+            "generation_ms": round((generated - start) * 1000),
+            "postprocess_ms": round((processed - generated) * 1000),
+        }
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except Exception:
+        LOG.exception("Sprite generation failed")
+        return {"error": "Sprite generation failed. See the worker logs for details."}
+
+
+if __name__ == "__main__":
+    import runpod
+
+    runpod.serverless.start({"handler": handler})
