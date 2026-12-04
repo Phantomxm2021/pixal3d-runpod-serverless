@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from handler import FBX_MAGIC, MAX_FBX_BYTES
+from handler import FBX_MAGIC
 from hymotion.pipeline.body_model import WoodenMesh
 from hymotion.utils.smplh2woodfbx import SMPLH2WoodFBX
 from hymotion.utils.t2m_runtime import FBX_AVAILABLE
@@ -23,7 +23,7 @@ def main():
     with TemporaryDirectory() as directory:
         output = Path(directory) / "check.fbx"
         assert SMPLH2WoodFBX().convert_npz_to_fbx(pose, str(output))
-        assert len(FBX_MAGIC) < output.stat().st_size < MAX_FBX_BYTES
+        assert output.stat().st_size > len(FBX_MAGIC)
         with output.open("rb") as stream:
             assert stream.read(len(FBX_MAGIC)) == FBX_MAGIC
         print(f"Verified binary FBX export ({output.stat().st_size} bytes)")

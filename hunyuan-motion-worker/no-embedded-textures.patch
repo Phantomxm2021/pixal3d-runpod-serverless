@@ -9,7 +9,7 @@ diff --git a/hymotion/utils/smplh2woodfbx.py b/hymotion/utils/smplh2woodfbx.py
 -        ios.SetBoolProp(fbx.EXP_FBX_EMBEDDED, True)
 -        ios.SetBoolProp(fbx.EXP_FBX_MATERIAL, True)
 -        ios.SetBoolProp(fbx.EXP_FBX_TEXTURE, True)
-+    # RunPod worker change: keep motion FBX files small enough for inline delivery.
++    # RunPod worker change: export motion without embedded textures.
 +    ios.SetBoolProp(fbx.EXP_FBX_EMBEDDED, embed_textures)
 +    ios.SetBoolProp(fbx.EXP_FBX_MATERIAL, embed_textures)
 +    ios.SetBoolProp(fbx.EXP_FBX_TEXTURE, embed_textures)

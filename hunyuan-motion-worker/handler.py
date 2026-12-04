@@ -1,5 +1,6 @@
-import base64
+import hashlib
 import logging
+import os
 import secrets
 import tempfile
 from functools import lru_cache
@@ -17,7 +18,7 @@ QWEN_REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
 RUNPOD_HUB_CACHE = Path("/runpod-volume/huggingface-cache/hub")
 LICENSE_URL = f"https://huggingface.co/{MODEL_REPO}/blob/{MODEL_REVISION}/LICENSE.txt"
 FBX_MAGIC = b"Kaydara FBX Binary  \x00\x1a\x00"
-MAX_FBX_BYTES = 6_000_000
+SIGNED_URL_TTL = 3600
 GPU_LOCK = Lock()
 
 
@@ -91,44 +92,86 @@ def parse_input(payload):
     return prompt.strip(), float(seconds), seed
 
 
+@lru_cache(maxsize=1)
+def output_storage():
+    import boto3
+    from botocore.config import Config
+
+    bucket = os.environ["HY_MOTION_OUTPUT_BUCKET"]
+    client = boto3.client(
+        "s3",
+        endpoint_url=os.environ["HY_MOTION_OUTPUT_ENDPOINT_URL"],
+        region_name=os.environ.get("AWS_DEFAULT_REGION", "auto"),
+        config=Config(
+            signature_version="s3v4",
+            request_checksum_calculation="when_required",
+        ),
+    )
+    return client, bucket
+
+
+def upload_fbx(client, bucket, path, job_id):
+    job_key = hashlib.sha256(job_id.encode("utf-8")).hexdigest()
+    key = f"hunyuan-motion/{job_key}.fbx"
+    with path.open("rb") as stream:
+        if stream.read(len(FBX_MAGIC)) != FBX_MAGIC:
+            raise RuntimeError("FBX export did not produce a valid binary header")
+        stream.seek(0)
+        client.put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=stream,
+            ContentType="application/octet-stream",
+            ContentDisposition='attachment; filename="motion.fbx"',
+        )
+    return client.generate_presigned_url(
+        "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=SIGNED_URL_TTL
+    )
+
+
 def handler(job):
     try:
         prompt, seconds, seed = parse_input(job.get("input"))
     except ValueError as exc:
         return {"error": str(exc)}
 
-    with GPU_LOCK, tempfile.TemporaryDirectory(prefix="hy-motion-") as output_dir:
-        runtime = get_runtime()
-        started = perf_counter()
-        _, files, motion = runtime.generate_motion(
-            text=prompt,
-            seeds_csv=str(seed),
-            duration=seconds,
-            cfg_scale=5.0,
-            output_format="fbx",
-            output_dir=output_dir,
-            output_filename="motion",
-        )
-        elapsed_ms = round((perf_counter() - started) * 1000)
+    client, bucket = output_storage()
+    with tempfile.TemporaryDirectory(prefix="hy-motion-") as output_dir:
+        with GPU_LOCK:
+            runtime = get_runtime()
+            started = perf_counter()
+            _, files, motion = runtime.generate_motion(
+                text=prompt,
+                seeds_csv=str(seed),
+                duration=seconds,
+                cfg_scale=5.0,
+                output_format="fbx",
+                output_dir=output_dir,
+                output_filename="motion",
+            )
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            frames = motion["rot6d"].shape[1]
         fbx = next((Path(name) for name in files if Path(name).suffix == ".fbx"), None)
-        if fbx is None or fbx.stat().st_size > MAX_FBX_BYTES:
-            raise RuntimeError("FBX export failed or exceeded the inline size limit")
-        data = fbx.read_bytes()
-        if not data.startswith(FBX_MAGIC):
-            raise RuntimeError("FBX export did not produce a valid binary header")
-        frames = motion["rot6d"].shape[1]
+        if fbx is None:
+            raise RuntimeError("FBX export failed")
+        size = fbx.stat().st_size
+        started = perf_counter()
+        fbx_url = upload_fbx(client, bucket, fbx, job["id"])
+        delivery_ms = round((perf_counter() - started) * 1000)
 
-    logging.info("Generated %s frames and %s bytes in %s ms", frames, len(data), elapsed_ms)
+    logging.info("Uploaded a %s-frame FBX (%s bytes) in %s ms", frames, size, delivery_ms)
     return {
         "model": MODEL,
         "filename": "motion.fbx",
-        "fbx_base64": base64.b64encode(data).decode("ascii"),
-        "bytes": len(data),
+        "fbx_url": fbx_url,
+        "url_expires_in_seconds": SIGNED_URL_TTL,
+        "bytes": size,
         "frames": frames,
         "fps": 30,
         "seconds": frames / 30,
         "seed": seed,
         "generation_ms": elapsed_ms,
+        "delivery_ms": delivery_ms,
         "license_url": LICENSE_URL,
     }
 
