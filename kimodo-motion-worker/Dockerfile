@@ -16,9 +16,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 ARG KIMODO_REF=e1c219c99b4b94ba48be1fb6a1cbc64ecee4c954
+# The worker uses the local encoder and does not run Kimodo's Gradio server.
 RUN git init /tmp/kimodo \
     && git -C /tmp/kimodo fetch --depth=1 https://github.com/nv-tlabs/kimodo.git "$KIMODO_REF" \
     && git -C /tmp/kimodo checkout --detach FETCH_HEAD \
+    && sed -i '/^[[:space:]]*"gradio>=/d' /tmp/kimodo/pyproject.toml \
     && python -m pip install --no-cache-dir /tmp/kimodo boto3==1.44.17 runpod==2.4.1 \
     && python -m pip check \
     && rm -rf /tmp/kimodo
