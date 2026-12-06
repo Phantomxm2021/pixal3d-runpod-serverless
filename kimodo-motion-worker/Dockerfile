@@ -12,7 +12,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        blender build-essential ca-certificates cmake git libeigen3-dev pybind11-dev \
+        blender build-essential ca-certificates cmake git libeigen3-dev \
+    && rm -f /opt/conda/bin/cmake \
+    && /usr/bin/cmake --version \
     && rm -rf /var/lib/apt/lists/*
 
 ARG KIMODO_REF=e1c219c99b4b94ba48be1fb6a1cbc64ecee4c954
