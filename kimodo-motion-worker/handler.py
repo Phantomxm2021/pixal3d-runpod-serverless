@@ -118,7 +118,7 @@ def handler(job):
     with tempfile.TemporaryDirectory(prefix="kimodo-motion-") as directory:
         bvh = Path(directory) / "motion.bvh"
         fbx = Path(directory) / "motion.fbx"
-        with GPU_LOCK, torch.inference_mode():
+        with GPU_LOCK, torch.no_grad():
             started = perf_counter()
             model = load_runtime()
             load_ms = round((perf_counter() - started) * 1000)
@@ -131,18 +131,19 @@ def handler(job):
                 prompt,
                 frames,
                 num_denoising_steps=100,
+                num_samples=1,
                 post_processing=True,
             )
             skeleton = model.output_skeleton.to("cuda:0")
             save_motion_bvh(
                 bvh,
-                global_rots_to_local_rots(motion["global_rot_mats"], skeleton),
-                motion["posed_joints"][:, skeleton.root_idx, :],
+                global_rots_to_local_rots(motion["global_rot_mats"][0], skeleton),
+                motion["posed_joints"][0, :, skeleton.root_idx, :],
                 skeleton=skeleton,
                 fps=fps,
                 standard_tpose=True,
             )
-            frames = motion["posed_joints"].shape[0]
+            frames = motion["posed_joints"].shape[1]
             peak_vram_mib = round(torch.cuda.max_memory_allocated() / 2**20)
             del motion
             inference_ms = round((perf_counter() - started) * 1000)
