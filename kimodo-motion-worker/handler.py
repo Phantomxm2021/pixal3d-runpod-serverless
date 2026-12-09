@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Lock
 from time import perf_counter
 
-from motion_constraints import RIGHT_SWORD_SLASH, right_sword_slash, sword_slash_metrics, sword_slash_passes
+from motion_constraints import RIGHT_SWORD_SLASH, parse_motion_edit, right_sword_slash, sword_slash_metrics, sword_slash_passes
 
 MODEL = "Kimodo-SOMA-RP-v1.2"
 LICENSE_URL = "https://huggingface.co/nvidia/Kimodo-SOMA-RP-v1.2/blob/0e3c89024d896064b6851201373f7834784a386b/LICENSE"
@@ -37,7 +37,12 @@ def parse_input(payload):
     constraint = payload.get("motion_constraint")
     if ("motion_constraint" in payload and constraint != RIGHT_SWORD_SLASH) or (constraint and seconds < 1.5):
         raise ValueError("right-hand slash constraints require 1.5 to 10 seconds")
-    return prompt.strip(), float(seconds), seed, constraint
+    edit = None
+    if "motion_edit" in payload:
+        if constraint != RIGHT_SWORD_SLASH:
+            raise ValueError("right-hand editing requires the sword slash constraint")
+        edit = parse_motion_edit(payload["motion_edit"])
+    return prompt.strip(), float(seconds), seed, constraint, edit
 
 
 @lru_cache(maxsize=1)
@@ -110,7 +115,7 @@ def upload_fbx(client, bucket, path, job_id):
 
 def handler(job):
     try:
-        prompt, seconds, seed, constraint = parse_input(job.get("input"))
+        prompt, seconds, seed, constraint, edit = parse_input(job.get("input"))
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -133,7 +138,7 @@ def handler(job):
             fps = int(model.fps)
             frames = round(seconds * fps)
             seed_everything(seed)
-            constraints = right_sword_slash(model.skeleton, frames) if constraint else []
+            constraints = right_sword_slash(model.skeleton, frames, edit) if constraint else []
             motion = model(
                 prompt,
                 frames,
@@ -144,8 +149,8 @@ def handler(job):
             )
             skeleton = model.output_skeleton.to("cuda:0")
             if constraint:
-                metrics = sword_slash_metrics(motion["posed_joints"][0], skeleton)
-                if not sword_slash_passes(metrics):
+                metrics = sword_slash_metrics(motion["posed_joints"][0], skeleton, edit)
+                if not sword_slash_passes(metrics, edit):
                     logging.info("Constrained motion missed its acceptance criteria: %s", metrics)
                     return {"error": "右手未完成横扫，或身体转向过多。", "motion_constraint": constraint, "constraint_metrics": metrics}
             save_motion_bvh(
@@ -188,6 +193,7 @@ def handler(job):
         "peak_vram_mib": peak_vram_mib,
         "license_url": LICENSE_URL,
         **({"motion_constraint": constraint, "constraint_metrics": metrics} if metrics is not None else {}),
+        **({"motion_edit_applied": True} if edit is not None else {}),
     }
 
 

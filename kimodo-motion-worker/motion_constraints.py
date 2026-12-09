@@ -2,6 +2,45 @@ import math
 
 
 RIGHT_SWORD_SLASH = "right-sword-slash-v1"
+POSITION_LIMITS = ((-1.1, .85), (-.85, .4), (.06, .9))
+ARM_KEYS = ((.29, -.78, -.16, .36), (.57, .46, -.21, .46), (1, -.38, -.38, .46))
+
+
+def parse_motion_edit(edit):
+    if not isinstance(edit, dict) or set(edit) != {"keys", "lock_heading"} or type(edit["lock_heading"]) is not bool:
+        raise ValueError("invalid right-hand keyframe settings")
+    keys = edit["keys"]
+    if not isinstance(keys, list) or len(keys) != 3:
+        raise ValueError("right-hand keyframe editing requires three keys")
+    prior = -1
+    for key in keys:
+        if not isinstance(key, dict) or set(key) != {"time", "position"}:
+            raise ValueError("invalid right-hand keyframe")
+        time, position = key["time"], key["position"]
+        if (type(time) not in (float, int) or not .05 <= time <= 1 or time - prior < .06 - 1e-8
+                or not isinstance(position, list) or len(position) != 3
+                or any(type(value) not in (float, int) or not lo <= value <= hi
+                       for value, (lo, hi) in zip(position, POSITION_LIMITS))):
+            raise ValueError("right-hand keyframe time or position is out of bounds")
+        prior = time
+    return edit
+
+
+def sweep_poses(edit):
+    guard = (-.38, -.38, .46, 65)
+    if edit is None:
+        return ((0, *guard), (*ARM_KEYS[0], 38), (.43, .02, -.15, .68, 88),
+                (*ARM_KEYS[1], 128), (1, *guard))
+    windup, slash, recovery = edit["keys"]
+    a, b, c = (key["position"] for key in edit["keys"])
+    middle = [(start + end) * .5 for start, end in zip(a, b)]
+    middle[2] = min(.9, middle[2] + .20)
+    poses = [(0, *guard), (windup["time"], *a, 38),
+             ((windup["time"] + slash["time"]) * .5, *middle, 88),
+             (slash["time"], *b, 128), (recovery["time"], *c, 65)]
+    if recovery["time"] < 1:
+        poses.append((1, *c, 65))
+    return poses
 
 
 def aim_bone(source, target):
@@ -15,7 +54,7 @@ def aim_bone(source, target):
     return axis_angle_to_matrix(torch.nn.functional.normalize(axis, dim=0) * angle)
 
 
-def right_sword_slash(skeleton, frames):
+def right_sword_slash(skeleton, frames, edit=None):
     """Author sparse SOMA wrist and pelvis keys in the model's world space."""
     import torch
     from kimodo.constraints import RightHandConstraintSet, Root2DConstraintSet, compute_global_heading
@@ -40,20 +79,18 @@ def right_sword_slash(skeleton, frames):
 
     # Phase, lateral offset, height below the shoulder, reach, wrist yaw.
     # Offsets use arm length so the targets remain reachable across SOMA variants.
-    guard = (-.38, -.38, .46, 65)
-    poses = (
-        (0, *guard),
-        (.29, -.78, -.16, .36, 38),
-        (.43, .02, -.15, .68, 88),
-        (.57, .46, -.21, .46, 128),
-        (1, *guard),
-    )
+    poses = sweep_poses(edit)
+    lock_heading = edit is None or edit["lock_heading"]
     def frames_for(phases):
         # The denoiser transfers indices to its device. Kimodo's correction
         # pass also uses these indices to build masks in CPU memory.
         return torch.tensor([round(phase * (frames - 1)) for phase in phases], dtype=torch.long)
 
-    wrist_frames = frames_for([pose[0] for pose in poses])
+    # An edited recovery near the end can quantize to the same frame as the
+    # final hold. Keep just one constraint per frame.
+    poses_by_frame = {round(pose[0] * (frames - 1)): pose for pose in poses}
+    wrist_frames = torch.tensor(list(poses_by_frame), dtype=torch.long)
+    poses = list(poses_by_frame.values())
     neutral = rest - root + up * hip_height
     local = torch.eye(3, device=rest.device, dtype=rest.dtype).repeat(len(poses), len(rest), 1, 1)
     for i, (_, x, y, z, yaw) in enumerate(poses):
@@ -74,6 +111,15 @@ def right_sword_slash(skeleton, frames):
         local[i, wrist_id] = elbow_rotation.T @ wrist_rotation
 
     rotations, positions, _ = skeleton.fk(local, neutral[skeleton.root_idx].expand(len(poses), -1))
+    if not lock_heading:
+        class RightHandWithFreeHeading(RightHandConstraintSet):
+            def update_constraints(self, data_dict, index_dict):
+                super().update_constraints(data_dict, index_dict)
+                # The upstream hand class implicitly adds heading at wrist keys.
+                data_dict["global_root_heading"].pop()
+                index_dict["global_root_heading"].pop()
+
+        return [RightHandWithFreeHeading(skeleton, wrist_frames, positions, rotations, None)]
     hand = RightHandConstraintSet(skeleton, wrist_frames, positions, rotations, None)
     root_frames = frames_for([i / 8 for i in range(9)])
     heading = compute_global_heading(neutral[None], skeleton).expand(len(root_frames), -1)
@@ -84,7 +130,7 @@ def right_sword_slash(skeleton, frames):
     return [hand, facing]
 
 
-def sword_slash_metrics(joints, skeleton):
+def sword_slash_metrics(joints, skeleton, edit=None):
     """Measure the wrist against the animated chest and check for a whole-body turn."""
     import torch
 
@@ -96,8 +142,11 @@ def sword_slash_metrics(joints, skeleton):
     wrist = joints[:, index["RightHand"]]
     lateral = ((wrist - chest) * across).sum(dim=-1)
     count = len(joints) - 1
-    swing_start = lateral[round(.20 * count):round(.39 * count) + 1].amin()
-    swing_end = lateral[round(.46 * count):round(.70 * count) + 1].amax()
+    windup = edit["keys"][0]["time"] if edit else .29
+    slash = edit["keys"][1]["time"] if edit else .57
+    half = min(.11, (slash - windup) * .42)
+    swing_start = lateral[round((windup - min(windup, half)) * count):round((windup + half) * count) + 1].amin()
+    swing_end = lateral[round((slash - half) * count):round(min(1, slash + half) * count) + 1].amax()
 
     def yaw_change(axis):
         axis = torch.nn.functional.normalize(axis[:, [0, 2]], dim=-1)
@@ -113,7 +162,12 @@ def sword_slash_metrics(joints, skeleton):
     }
 
 
-def sword_slash_passes(metrics):
+def sword_slash_passes(metrics, edit=None):
+    if edit is not None:
+        # The editor allows changes to the sweep amplitude and to body rotation.
+        return all(math.isfinite(value) for value in metrics.values()) and (
+            not edit["lock_heading"] or (metrics["max_hip_yaw_deg"] <= 35 and metrics["max_shoulder_yaw_deg"] <= 55)
+        )
     return (
         metrics["right_start_m"] < -.12
         and metrics["left_finish_m"] > .10
