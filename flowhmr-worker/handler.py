@@ -237,10 +237,13 @@ def prepare_smplh():
 def load_runtime():
     import torch
     from flowhmr.pipeline.v2m_inference import V2MInferenceEngine
+    from huggingface_hub.utils import tqdm as hub_progress
 
     if not torch.cuda.is_available():
         raise RuntimeError("FlowHMR requires a CUDA worker")
     prepare_smplh()
+    # Concurrent snapshot downloads must share an initialized progress lock.
+    hub_progress.get_lock()
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(prepare_hf_asset, ("flowhmr", "yolo", "sam")))
     torch.set_num_threads(2)
