@@ -1,0 +1,160 @@
+diff --git a/flowhmr/core/export/smplh2fbx.py b/flowhmr/core/export/smplh2fbx.py
+index 112c75b..2bfd331 100644
+--- a/flowhmr/core/export/smplh2fbx.py
++++ b/flowhmr/core/export/smplh2fbx.py
+@@ -21,7 +21,6 @@ from .fbx_utils import (
+     build_skeleton_nodes,
+     create_manager,
+     export_scene_atomic,
+-    strip_mesh_geometry,
+ )
+ 
+ logger = logging.getLogger(__name__)
+@@ -169,24 +168,21 @@ class SMPLH2FBX:
+         time_mode = fbx.FbxTime().ConvertFrameRateToTimeMode(fps)
+         scene.GetGlobalSettings().SetTimeMode(time_mode)
+ 
+-        # Build Mesh
+-        faces = self.smpl_data.get("f", None)
+-        if faces is None:
+-            faces = self.smpl_data.get("faces", None)
+-        if faces is None:
+-            raise KeyError("SMPLH model missing faces key: expected `f` (preferred) or `faces`.")
+-        geo_node = build_mesh_node(
+-            scene, v_shaped[0].numpy() * scale, faces,
+-            uv_coords=self.uv_coords, uv_faces=self.uv_faces,
+-        )
+-
+-        # Build Skeleton
+         parents = np.array(self.smpl_data["kintree_table"][0]).copy()
+         parents[0] = -1
+         skel_nodes = build_skeleton_nodes(self.mgr, scene, rest_pose_trans * scale, parents, self.joint_names_ordered)
+ 
+-        # Skinning
+-        apply_skinning(scene, geo_node, skel_nodes, self.smpl_data["weights"])
++        if export_mesh:
++            faces = self.smpl_data.get("f")
++            if faces is None:
++                faces = self.smpl_data.get("faces")
++            if faces is None:
++                raise KeyError("SMPLH model missing faces key: expected `f` or `faces`.")
++            geo_node = build_mesh_node(
++                scene, v_shaped[0].numpy() * scale, faces,
++                uv_coords=self.uv_coords, uv_faces=self.uv_faces,
++            )
++            apply_skinning(scene, geo_node, skel_nodes, self.smpl_data["weights"])
+ 
+         # Animate
+         stack = fbx.FbxAnimStack.Create(scene, "Anim")
+@@ -204,11 +200,10 @@ class SMPLH2FBX:
+         for i, node in enumerate(skel_nodes):
+             animate_rotation_from_rotmats(layer, node, rot_mats[:, i], frame_dur)
+ 
+-        if not export_mesh:
+-            strip_mesh_geometry(scene)
+-
+-        export_scene_atomic(self.mgr, scene, outname, embed_textures=export_mesh)
+-        scene.Destroy()
++        try:
++            export_scene_atomic(self.mgr, scene, outname, embed_textures=export_mesh)
++        finally:
++            scene.Destroy()
+         return True
+ 
+ 
+diff --git a/flowhmr/pipeline/v2m_inference.py b/flowhmr/pipeline/v2m_inference.py
+index 6bb490e..bd8f532 100644
+--- a/flowhmr/pipeline/v2m_inference.py
++++ b/flowhmr/pipeline/v2m_inference.py
+@@ -259,7 +259,7 @@ def _rotate_smplh_params_y180(poses_aa: np.ndarray, trans: np.ndarray):
+     return poses_aa, trans
+ 
+ 
+-def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True, export_mesh: bool = True):
++def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True, export_mesh: bool = True, write_fbx: bool = True):
+     """Write the SMPL-H npz and, if the Autodesk FBX SDK is installed, the .fbx."""
+     from flowhmr.core.math.geometry import (
+         rot6d_to_rotation_matrix,
+@@ -305,6 +305,8 @@ def save_fbx(output: dict, length: int, output_path: str, save_npz: bool = True,
+         npz_path = output_path.replace(".fbx", ".npz")
+         np.savez(npz_path, **params)
+ 
++    if not write_fbx:
++        return
+     try:
+         from flowhmr.core.export.smplh2fbx import SMPLH2FBX
+     except ImportError:  # fbxsdkpy not installed: npz only
+@@ -902,7 +904,8 @@ class V2MInferenceEngine:
+                       person_selector: Callable = None,
+                       progress_callback: Callable[[StageName, int, str], None] = None,
+                       cancel_check: Callable[[], None] = None,
+-                      sam_chunk_size: int = 16) -> str:
++                      sam_chunk_size: int = 16, write_fbx: bool = True,
++                      cache_features: bool = True) -> str:
+         """Video -> SMPL-H motion.
+ 
+         static_camera: skip camera estimation and use a fixed pose with default intrinsics.
+@@ -1053,8 +1056,7 @@ class V2MInferenceEngine:
+                     torch.is_tensor(cached_tokens)
+                     and cached_tokens.shape == (t_track, 3072)
+                 )
+-                del cached_tokens
+-            except Exception as exc:
++                except Exception as exc:
+                 print(f"  [sam] cached features could not be loaded ({exc}), recomputing")
+         if feature_cached:
+             print(f"  [sam] skip (exists): {feat_pt_path}")
+@@ -1123,8 +1125,9 @@ class V2MInferenceEngine:
+                     f"SAM returned {tuple(tokens.shape)} for track [{s},{e}], "
+                     f"expected ({t_track}, 3072); incomplete features were not cached."
+                 )
+-            torch.save(tokens, feat_pt_path)
+-            print(f"  [sam] saved -> {feat_pt_path}  (shape={tuple(tokens.shape)})")
++            if cache_features:
++                torch.save(tokens, feat_pt_path)
++                print(f"  [sam] saved -> {feat_pt_path}  (shape={tuple(tokens.shape)})")
+             _pcb(StageName.FEATURE_EXTRACT, 100, "SAM done")
+ 
+         # ==== Step 4: Generation ====
+@@ -1139,7 +1142,7 @@ class V2MInferenceEngine:
+         s, e = int(start_end_arr[0]), int(start_end_arr[1])
+         expected_len = e - s + 1
+ 
+-        sam_tokens = torch.load(feat_pt_path, map_location="cpu", weights_only=True)
++        sam_tokens = cached_tokens if feature_cached else tokens
+         sam_tokens = sam_tokens.to(torch.float32).contiguous()
+         T = sam_tokens.shape[0]
+         assert T == expected_len, f"sam_tokens.shape[0]={T} != expected {expected_len}"
+@@ -1177,13 +1180,13 @@ class V2MInferenceEngine:
+             origin_output["trans"][:, :, 1] -= floor_y[:, None]
+ 
+         save_fbx(origin_output, length=T, output_path=origin_fbx_path,
+-                 save_npz=True, export_mesh=True)
++                 save_npz=True, export_mesh=True, write_fbx=write_fbx)
+         _pcb(StageName.GENERATION, 70, "Origin FBX saved")
+ 
+         if self.postprocess is not None:
+             output = self.postprocess.run(output)
+             save_fbx(output, length=T, output_path=final_fbx_path,
+-                     save_npz=True, export_mesh=True)
++                     save_npz=True, export_mesh=True, write_fbx=write_fbx)
+         _pcb(StageName.GENERATION, 100, "Generation complete")
+ 
+ 
+diff --git a/flowhmr/utils/runtime_video_processing.py b/flowhmr/utils/runtime_video_processing.py
+index 7ef0c7f..3a54ccc 100755
+--- a/flowhmr/utils/runtime_video_processing.py
++++ b/flowhmr/utils/runtime_video_processing.py
+@@ -250,7 +250,11 @@ class VideoProcessor:
+         tmp_path = osp.join(backup_dir, f"{cache_base}.part.mp4")
+ 
+         def build_cmd(encoder_name: Optional[str]) -> List[str]:
+-            cmd = [ffmpeg_exe, "-y", "-ss", str(start_time), "-i", video_path]
++            cmd = [ffmpeg_exe, "-y", "-ss", str(start_time)]
++            demuxers = os.environ.get("FLOWHMR_VIDEO_DEMUXERS")
++            if demuxers:
++                cmd += ["-protocol_whitelist", "file", "-format_whitelist", demuxers]
++            cmd += ["-i", video_path]
+             if duration is not None:
+                 cmd += ["-t", str(duration)]
+             if force_fps and encoder_name:
