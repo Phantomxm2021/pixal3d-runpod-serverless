@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -146,7 +146,7 @@ def fetch_supabase_video(url, path):
     expected = Path(urlsplit(url).path).stem
     opener = build_opener(NoVideoRedirect())
     try:
-        request = Request(url, headers={"Accept": "video/mp4"})
+        request = Request(url, headers={"Accept": "video/mp4", "User-Agent": "FlowHMR-RunPod/1.0"})
         with opener.open(request, timeout=25) as response, path.open("wb") as output:
             length = int(response.headers.get("Content-Length", 0))
             if not 0 <= length <= MAX_SUPABASE_VIDEO_BYTES:
@@ -157,6 +157,8 @@ def fetch_supabase_video(url, path):
                     raise ValueError("Input video exceeds 64 MiB")
                 digest.update(chunk)
                 output.write(chunk)
+    except HTTPError as error:
+        raise RuntimeError(f"Input video could not be downloaded from private BGS storage (HTTP {error.code})") from None
     except (URLError, OSError):
         raise RuntimeError("Input video could not be downloaded from private BGS storage") from None
     if not total or (length and length != total) or digest.hexdigest() != expected:
