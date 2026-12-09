@@ -13,6 +13,9 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC_CHECKPOINT = "checkpoints/flowhmr_latest/flowhmr_latest.ckpt"
@@ -39,6 +42,7 @@ ASSETS = {
 INPUT_PREFIX = "flowhmr/input/"
 OUTPUT_PREFIX = "flowhmr/"
 MAX_VIDEO_BYTES = 128 * 1024 * 1024
+MAX_SUPABASE_VIDEO_BYTES = 64 * 1024 * 1024
 MAX_SECONDS = 30
 URL_TTL = 3600
 FPS = 30
@@ -48,11 +52,27 @@ GPU_LOCK = Lock()
 LOGGER = logging.getLogger(__name__)
 
 
+def supabase_video_url(value):
+    if not isinstance(value, str) or len(value) > 4096:
+        raise ValueError("video_url must be a signed BGS MP4 URL")
+    address = urlsplit(value)
+    key_pattern = r"/storage/v1/object/sign/asset-shed-flowhmr-inputs/flowhmr/input/[a-f0-9]{64}/[a-f0-9-]{36}/[a-f0-9]{64}\.mp4"
+    if (address.scheme != "https" or address.netloc != "bgs.phantominfra.com" or address.fragment
+            or not re.fullmatch(key_pattern, address.path) or not re.fullmatch(r"token=[A-Za-z0-9._-]+", address.query)
+            or any(character.isspace() for character in value)):
+        raise ValueError("video_url must be a signed BGS MP4 URL")
+    return value
+
+
 def parse_input(payload):
     if not isinstance(payload, dict):
         raise ValueError("input must be an object")
     video_key = payload.get("video_key")
-    if not isinstance(video_key, str) or not re.fullmatch(
+    if "video_url" in payload:
+        if "video_key" in payload:
+            raise ValueError("provide one video source")
+        video_key = supabase_video_url(payload.get("video_url"))
+    elif not isinstance(video_key, str) or not re.fullmatch(
         r"flowhmr/input/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]{0,180}",
         video_key,
     ) or len(video_key) > 512:
@@ -113,6 +133,34 @@ def fetch_object(client, bucket, key, path, size_limit, label):
     except (BotoCoreError, ClientError) as error:
         code = getattr(error, "response", {}).get("Error", {}).get("Code", type(error).__name__)
         raise RuntimeError(f"{label} could not be read from private R2 ({code})") from None
+
+
+class NoVideoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_supabase_video(url, path):
+    digest = hashlib.sha256()
+    total = 0
+    expected = Path(urlsplit(url).path).stem
+    opener = build_opener(NoVideoRedirect())
+    try:
+        request = Request(url, headers={"Accept": "video/mp4"})
+        with opener.open(request, timeout=25) as response, path.open("wb") as output:
+            length = int(response.headers.get("Content-Length", 0))
+            if not 0 <= length <= MAX_SUPABASE_VIDEO_BYTES:
+                raise ValueError("Input video exceeds 64 MiB")
+            while chunk := response.read(1024**2):
+                total += len(chunk)
+                if total > MAX_SUPABASE_VIDEO_BYTES:
+                    raise ValueError("Input video exceeds 64 MiB")
+                digest.update(chunk)
+                output.write(chunk)
+    except (URLError, OSError):
+        raise RuntimeError("Input video could not be downloaded from private BGS storage") from None
+    if not total or (length and length != total) or digest.hexdigest() != expected:
+        raise ValueError("Input video download does not match the uploaded MP4")
 
 
 def video_duration(path):
@@ -313,7 +361,10 @@ def handler(job):
             directory = Path(directory)
             path = directory / "source.video"
             started = perf_counter()
-            fetch_object(client, bucket, video_key, path, MAX_VIDEO_BYTES, "Input video")
+            if video_key.startswith("https://"):
+                fetch_supabase_video(video_key, path)
+            else:
+                fetch_object(client, bucket, video_key, path, MAX_VIDEO_BYTES, "Input video")
             duration = video_duration(path)
             download_ms = elapsed_ms(started)
             if interval is None:
