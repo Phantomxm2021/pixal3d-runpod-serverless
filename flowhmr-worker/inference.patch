@@ -63,7 +63,7 @@ index 112c75b..2bfd331 100644
  
  
 diff --git a/flowhmr/pipeline/v2m_inference.py b/flowhmr/pipeline/v2m_inference.py
-index 6bb490e..bd8f532 100644
+index 6bb490e..491a1de 100644
 --- a/flowhmr/pipeline/v2m_inference.py
 +++ b/flowhmr/pipeline/v2m_inference.py
 @@ -259,7 +259,7 @@ def _rotate_smplh_params_y180(poses_aa: np.ndarray, trans: np.ndarray):
@@ -94,16 +94,14 @@ index 6bb490e..bd8f532 100644
          """Video -> SMPL-H motion.
  
          static_camera: skip camera estimation and use a fixed pose with default intrinsics.
-@@ -1053,8 +1056,7 @@ class V2MInferenceEngine:
+@@ -1053,7 +1056,6 @@ class V2MInferenceEngine:
                      torch.is_tensor(cached_tokens)
                      and cached_tokens.shape == (t_track, 3072)
                  )
 -                del cached_tokens
--            except Exception as exc:
-+                except Exception as exc:
+             except Exception as exc:
                  print(f"  [sam] cached features could not be loaded ({exc}), recomputing")
          if feature_cached:
-             print(f"  [sam] skip (exists): {feat_pt_path}")
 @@ -1123,8 +1125,9 @@ class V2MInferenceEngine:
                      f"SAM returned {tuple(tokens.shape)} for track [{s},{e}], "
                      f"expected ({t_track}, 3072); incomplete features were not cached."
