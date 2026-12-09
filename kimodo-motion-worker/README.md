@@ -1,6 +1,6 @@
 # Kimodo SOMA-RP v1.2 on Runpod Serverless
 
-The queue worker accepts the Hunyuan Motion input fields `prompt`, `seconds` and `seed`. It generates one 30 FPS clip and uploads an animated SOMA skeleton FBX to private S3-compatible storage. The FBX contains 77 SOMA joints and a root bone, with no mesh.
+The queue worker accepts `prompt`, `seconds`, `seed` and an optional `motion_constraint`. It generates one 30 FPS clip and uploads an animated SOMA skeleton FBX to private S3-compatible storage. The FBX contains 77 SOMA joints and a root bone, with no mesh.
 
 ## Deploy
 
@@ -42,7 +42,10 @@ FBX_URL=$(jq -er 'select(.status == "COMPLETED") | .output.fbx_url' motion-resul
 | Input | Behavior |
 | --- | --- |
 | `prompt` | Required motion description, 1 to 1,000 characters |
-| `seconds` | 0.7 to 12 seconds, default 4, rounded to the nearest frame |
+| `seconds` | 0.7 to 10 seconds, default 4, rounded to the nearest frame |
 | `seed` | Unsigned 32-bit integer, randomly chosen when omitted |
+| `motion_constraint` | Optional `right-sword-slash-v1` for a right-to-left slash with sparse wrist and heading targets. Requires 1.5 to 10 seconds. |
 
 The output includes `fbx_url`, `skeleton`, `frames`, `fps`, `seconds`, `seed`, `bytes`, `gpu`, `peak_vram_mib`, `load_ms`, `inference_ms`, `generation_ms` and `delivery_ms`. `generation_ms` includes FBX export. Runpod's job duration separately accounts for platform startup and queueing.
+
+A constrained result also includes the applied `motion_constraint` and `constraint_metrics`. The worker rejects a clip if the wrist fails to cross the chest or the body turns too far.

@@ -9,6 +9,8 @@ from pathlib import Path
 from threading import Lock
 from time import perf_counter
 
+from motion_constraints import RIGHT_SWORD_SLASH, right_sword_slash, sword_slash_metrics, sword_slash_passes
+
 MODEL = "Kimodo-SOMA-RP-v1.2"
 LICENSE_URL = "https://huggingface.co/nvidia/Kimodo-SOMA-RP-v1.2/blob/0e3c89024d896064b6851201373f7834784a386b/LICENSE"
 ENCODER_REPO_CACHE = "models--meta-llama--Meta-Llama-3-8B-Instruct"
@@ -25,14 +27,17 @@ def parse_input(payload):
     if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 1000:
         raise ValueError("prompt must contain 1 to 1000 characters")
     seconds = payload.get("seconds", 4)
-    if type(seconds) not in (int, float) or not 0.7 <= seconds <= 12:
-        raise ValueError("seconds must be a number from 0.7 to 12")
+    if type(seconds) not in (int, float) or not 0.7 <= seconds <= 10:
+        raise ValueError("seconds must be a number from 0.7 to 10")
     seed = payload.get("seed")
     if seed is None:
         seed = secrets.randbits(32)
     if type(seed) is not int or not 0 <= seed < 2**32:
         raise ValueError("seed must be an integer from 0 to 4294967295")
-    return prompt.strip(), float(seconds), seed
+    constraint = payload.get("motion_constraint")
+    if ("motion_constraint" in payload and constraint != RIGHT_SWORD_SLASH) or (constraint and seconds < 1.5):
+        raise ValueError("right-hand slash constraints require 1.5 to 10 seconds")
+    return prompt.strip(), float(seconds), seed, constraint
 
 
 @lru_cache(maxsize=1)
@@ -105,7 +110,7 @@ def upload_fbx(client, bucket, path, job_id):
 
 def handler(job):
     try:
-        prompt, seconds, seed = parse_input(job.get("input"))
+        prompt, seconds, seed, constraint = parse_input(job.get("input"))
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -118,6 +123,7 @@ def handler(job):
     with tempfile.TemporaryDirectory(prefix="kimodo-motion-") as directory:
         bvh = Path(directory) / "motion.bvh"
         fbx = Path(directory) / "motion.fbx"
+        metrics = None
         with GPU_LOCK, torch.no_grad():
             started = perf_counter()
             model = load_runtime()
@@ -127,14 +133,21 @@ def handler(job):
             fps = int(model.fps)
             frames = round(seconds * fps)
             seed_everything(seed)
+            constraints = right_sword_slash(model.skeleton, frames) if constraint else []
             motion = model(
                 prompt,
                 frames,
                 num_denoising_steps=100,
                 num_samples=1,
                 post_processing=True,
+                constraint_lst=constraints,
             )
             skeleton = model.output_skeleton.to("cuda:0")
+            if constraint:
+                metrics = sword_slash_metrics(motion["posed_joints"][0], skeleton)
+                if not sword_slash_passes(metrics):
+                    logging.info("Constrained motion missed its acceptance criteria: %s", metrics)
+                    return {"error": "右手未完成横扫，或身体转向过多。", "motion_constraint": constraint, "constraint_metrics": metrics}
             save_motion_bvh(
                 bvh,
                 global_rots_to_local_rots(motion["global_rot_mats"][0], skeleton),
@@ -174,6 +187,7 @@ def handler(job):
         "gpu": torch.cuda.get_device_name(),
         "peak_vram_mib": peak_vram_mib,
         "license_url": LICENSE_URL,
+        **({"motion_constraint": constraint, "constraint_metrics": metrics} if metrics is not None else {}),
     }
 
 

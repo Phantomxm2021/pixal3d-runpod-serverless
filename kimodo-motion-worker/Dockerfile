@@ -48,7 +48,7 @@ shutil.rmtree(Path(os.environ["HF_HOME"]) / "xet", ignore_errors=True)
 PY
 
 WORKDIR /opt/worker
-COPY kimodo-motion-worker/handler.py kimodo-motion-worker/export_fbx.py ./
+COPY kimodo-motion-worker/handler.py kimodo-motion-worker/export_fbx.py kimodo-motion-worker/motion_constraints.py ./
 RUN python - <<'PY'
 from pathlib import Path
 
