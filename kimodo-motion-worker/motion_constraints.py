@@ -3,6 +3,7 @@ import math
 
 RIGHT_SWORD_SLASH = "right-sword-slash-v1"
 POSITION_LIMITS = ((-1.1, .85), (-.85, .4), (.06, .9))
+MOTION_POSITION_LIMITS = ((-1.1, 1.1), (-.9, 1), (-.65, .95))
 ARM_KEYS = ((.29, -.78, -.16, .36), (.57, .46, -.21, .46), (1, -.38, -.38, .46))
 
 
@@ -24,6 +25,33 @@ def parse_motion_edit(edit):
             raise ValueError("right-hand keyframe time or position is out of bounds")
         prior = time
     return edit
+
+
+def parse_motion_control(control, seconds):
+    if (not isinstance(control, dict) or set(control) != {"keys", "lock_heading"}
+            or type(control["lock_heading"]) is not bool):
+        raise ValueError("invalid motion controls")
+    keys = control["keys"]
+    if not isinstance(keys, list) or len(keys) > 16 or (not keys and not control["lock_heading"]):
+        raise ValueError("motion controls require up to sixteen keys or a heading lock")
+    slots = set()
+    last = math.floor(seconds * 30 + .5) - 1
+    for key in keys:
+        if not isinstance(key, dict) or set(key) != {"hand", "time", "position", "rotation"}:
+            raise ValueError("invalid hand keyframe")
+        hand, time, position, rotation = (key[k] for k in ("hand", "time", "position", "rotation"))
+        if (hand not in ("left", "right") or type(time) not in (float, int) or not 0 <= time <= 1
+                or not isinstance(position, list) or len(position) != 3
+                or any(type(v) not in (float, int) or not lo <= v <= hi
+                       for v, (lo, hi) in zip(position, MOTION_POSITION_LIMITS))
+                or not isinstance(rotation, list) or len(rotation) != 3
+                or any(type(v) not in (float, int) or not -180 <= v <= 180 for v in rotation)):
+            raise ValueError("hand keyframe time, position, or rotation is invalid")
+        slot = (hand, math.floor(time * last + .5))
+        if slot in slots:
+            raise ValueError("a hand can have only one keyframe per frame")
+        slots.add(slot)
+    return control
 
 
 def sweep_poses(edit):
@@ -50,8 +78,120 @@ def aim_bone(source, target):
     source = torch.nn.functional.normalize(source, dim=0)
     target = torch.nn.functional.normalize(target, dim=0)
     axis = torch.linalg.cross(source, target)
-    angle = torch.atan2(axis.norm(), source.dot(target))
+    cosine = source.dot(target)
+    if axis.norm() < 1e-6 and cosine < 0:
+        basis = torch.zeros_like(source)
+        basis[source.abs().argmin()] = 1
+        axis = torch.linalg.cross(source, basis)
+        return axis_angle_to_matrix(torch.nn.functional.normalize(axis, dim=0) * math.pi)
+    angle = torch.atan2(axis.norm(), cosine)
     return axis_angle_to_matrix(torch.nn.functional.normalize(axis, dim=0) * angle)
+
+
+def pose_arm(local, rest, arm, target, wrist_rotation, up):
+    import torch
+
+    shoulder, elbow, wrist = arm
+    upper = rest[elbow] - rest[shoulder]
+    lower = rest[wrist] - rest[elbow]
+    a, b = upper.norm(), lower.norm()
+    reach = target - rest[shoulder]
+    direction = torch.nn.functional.normalize(reach, dim=0)
+    if reach.norm() < 1e-5:
+        direction = torch.nn.functional.normalize(rest[wrist] - rest[shoulder], dim=0)
+    distance = reach.norm().clamp((a - b).abs() + .002, a + b - .002)
+    elbow_axis = -up + direction * direction.dot(up)
+    # A straight overhead target has no downward elbow direction.
+    if elbow_axis.norm() < 1e-4:
+        outward = torch.nn.functional.normalize(upper, dim=0)
+        elbow_axis = outward - direction * direction.dot(outward)
+    along = (a.square() - b.square() + distance.square()) / (2 * distance)
+    elbow_goal = direction * along + torch.nn.functional.normalize(elbow_axis, dim=0) * (
+        a.square() - along.square()
+    ).clamp_min(0).sqrt()
+    shoulder_rotation = aim_bone(upper, elbow_goal)
+    elbow_rotation = aim_bone(lower, direction * distance - elbow_goal)
+    local[shoulder] = shoulder_rotation
+    local[elbow] = shoulder_rotation.T @ elbow_rotation
+    local[wrist] = elbow_rotation.T @ wrist_rotation
+
+
+def authored_motion_constraints(skeleton, frames, control):
+    """Use arbitrary hand keys and an independent heading condition on a SOMA rig."""
+    import torch
+    from kimodo.constraints import (
+        LeftHandConstraintSet, RightHandConstraintSet, Root2DConstraintSet, compute_global_heading,
+    )
+    from kimodo.geometry import axis_angle_to_matrix
+
+    class HandOnly:
+        def update_constraints(self, data_dict, index_dict):
+            super().update_constraints(data_dict, index_dict)
+            # A hand key must not pin the body's path or orientation.
+            for feature in ("root_y_pos", "smooth_root_2d", "global_root_heading"):
+                data_dict[feature].pop()
+                index_dict[feature].pop()
+
+    class LeftHand(HandOnly, LeftHandConstraintSet):
+        pass
+
+    class RightHand(HandOnly, RightHandConstraintSet):
+        pass
+
+    class HeadingOnly(Root2DConstraintSet):
+        name = "heading-only"
+
+        def update_constraints(self, data_dict, index_dict):
+            data_dict["global_root_heading"].append(self.global_root_heading)
+            index_dict["global_root_heading"].append(self.frame_indices)
+
+    rest = skeleton.neutral_joints.float()
+    joints = skeleton.bone_index
+    pelvis = rest[skeleton.root_idx]
+    up = rest.new_tensor([0., 1., 0.])
+    lateral = rest[joints["LeftArm"]] - rest[joints["RightArm"]]
+    lateral[1] = 0
+    lateral = torch.nn.functional.normalize(lateral, dim=0)
+    forward = torch.linalg.cross(lateral, up)
+    hip_height = pelvis[1] - rest[joints["RightFoot"], 1] + .065
+    neutral = rest - pelvis + up * hip_height
+    center = (neutral[joints["LeftArm"]] + neutral[joints["RightArm"]]) * .5
+    by_frame = {}
+    for key in control["keys"]:
+        frame = math.floor(key["time"] * (frames - 1) + .5)
+        by_frame.setdefault(frame, []).append(key)
+
+    constraints = []
+    if by_frame:
+        frame_keys = sorted(by_frame)
+        local = torch.eye(3, device=rest.device, dtype=rest.dtype).repeat(len(frame_keys), len(rest), 1, 1)
+        selections = {"left": [], "right": []}
+        for i, frame in enumerate(frame_keys):
+            for key in by_frame[frame]:
+                side = key["hand"]
+                selections[side].append(i)
+                arm = [joints[side.title() + name] for name in ("Arm", "ForeArm", "Hand")]
+                a, b, c = neutral[arm]
+                length = (a - b).norm() + (b - c).norm()
+                x, y, z = key["position"]
+                target = center + (x * lateral + y * up + z * forward) * length
+                pitch, yaw, roll = [math.radians(v) for v in key["rotation"]]
+                rotation = (axis_angle_to_matrix(forward * roll) @ axis_angle_to_matrix(up * yaw)
+                            @ axis_angle_to_matrix(lateral * pitch))
+                grip = axis_angle_to_matrix(up * math.radians(65 if side == "right" else -65))
+                pose_arm(local[i], neutral, arm, target, rotation @ grip, up)
+        rotations, positions, _ = skeleton.fk(local, neutral[skeleton.root_idx].expand(len(frame_keys), -1))
+        for side, constraint_type in (("left", LeftHand), ("right", RightHand)):
+            indices = selections[side]
+            if indices:
+                times = torch.tensor([frame_keys[i] for i in indices], dtype=torch.long)
+                constraints.append(constraint_type(skeleton, times, positions[indices], rotations[indices], None))
+    if control["lock_heading"]:
+        heading_frames = torch.tensor([math.floor(i / 8 * (frames - 1) + .5) for i in range(9)], dtype=torch.long)
+        heading = compute_global_heading(neutral[None], skeleton).expand(len(heading_frames), -1)
+        constraints.append(HeadingOnly(skeleton, heading_frames, rest.new_zeros(len(heading_frames), 2),
+                                       global_root_heading=heading))
+    return constraints
 
 
 def right_sword_slash(skeleton, frames, edit=None):
@@ -70,10 +210,7 @@ def right_sword_slash(skeleton, frames, edit=None):
     left = torch.nn.functional.normalize(left, dim=0)
     up = rest.new_tensor([0.0, 1.0, 0.0])
     front = torch.linalg.cross(left, up)
-    upper = rest[elbow_id] - shoulder
-    forearm = rest[wrist_id] - rest[elbow_id]
-    upper_length, lower_length = upper.norm(), forearm.norm()
-    arm_length = upper_length + lower_length
+    arm_length = (rest[elbow_id] - shoulder).norm() + (rest[wrist_id] - rest[elbow_id]).norm()
     hip_height = root[1] - rest[joints["RightFoot"], 1] + .065
     shoulder_height = shoulder[1] - root[1] + hip_height
 
@@ -95,20 +232,8 @@ def right_sword_slash(skeleton, frames, edit=None):
     local = torch.eye(3, device=rest.device, dtype=rest.dtype).repeat(len(poses), len(rest), 1, 1)
     for i, (_, x, y, z, yaw) in enumerate(poses):
         target = (left * x + up * y + front * z) * arm_length + up * shoulder_height
-        reach = target - neutral[shoulder_id]
-        direction = torch.nn.functional.normalize(reach, dim=0)
-        distance = reach.norm().clamp((upper_length - lower_length).abs() + .002, arm_length - .002)
-        # The elbow bends down. Give Kimodo both the wrist goal and a coherent
-        # key pose because its correction pass reconstructs targets using FK.
-        elbow_axis = torch.nn.functional.normalize(-up + direction * direction.dot(up), dim=0)
-        along = (upper_length.square() - lower_length.square() + distance.square()) / (2 * distance)
-        elbow = direction * along + elbow_axis * (upper_length.square() - along.square()).clamp_min(0).sqrt()
-        shoulder_rotation = aim_bone(upper, elbow)
-        elbow_rotation = aim_bone(forearm, direction * distance - elbow)
         wrist_rotation = axis_angle_to_matrix(up * math.radians(yaw))
-        local[i, shoulder_id] = shoulder_rotation
-        local[i, elbow_id] = shoulder_rotation.T @ elbow_rotation
-        local[i, wrist_id] = elbow_rotation.T @ wrist_rotation
+        pose_arm(local[i], neutral, (shoulder_id, elbow_id, wrist_id), target, wrist_rotation, up)
 
     rotations, positions, _ = skeleton.fk(local, neutral[skeleton.root_idx].expand(len(poses), -1))
     if not lock_heading:

@@ -9,7 +9,10 @@ from pathlib import Path
 from threading import Lock
 from time import perf_counter
 
-from motion_constraints import RIGHT_SWORD_SLASH, parse_motion_edit, right_sword_slash, sword_slash_metrics, sword_slash_passes
+from motion_constraints import (
+    RIGHT_SWORD_SLASH, authored_motion_constraints, parse_motion_control, parse_motion_edit,
+    right_sword_slash, sword_slash_metrics, sword_slash_passes,
+)
 
 MODEL = "Kimodo-SOMA-RP-v1.2"
 LICENSE_URL = "https://huggingface.co/nvidia/Kimodo-SOMA-RP-v1.2/blob/0e3c89024d896064b6851201373f7834784a386b/LICENSE"
@@ -42,7 +45,12 @@ def parse_input(payload):
         if constraint != RIGHT_SWORD_SLASH:
             raise ValueError("right-hand editing requires the sword slash constraint")
         edit = parse_motion_edit(payload["motion_edit"])
-    return prompt.strip(), float(seconds), seed, constraint, edit
+    control = None
+    if "motion_control" in payload:
+        if constraint is not None or edit is not None:
+            raise ValueError("use one motion constraint format per request")
+        control = parse_motion_control(payload["motion_control"], seconds)
+    return prompt.strip(), float(seconds), seed, constraint, edit, control
 
 
 @lru_cache(maxsize=1)
@@ -115,7 +123,7 @@ def upload_fbx(client, bucket, path, job_id):
 
 def handler(job):
     try:
-        prompt, seconds, seed, constraint, edit = parse_input(job.get("input"))
+        prompt, seconds, seed, constraint, edit, control = parse_input(job.get("input"))
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -136,9 +144,11 @@ def handler(job):
             torch.cuda.reset_peak_memory_stats()
             started = perf_counter()
             fps = int(model.fps)
-            frames = round(seconds * fps)
+            frames = int(seconds * fps + .5)
             seed_everything(seed)
             constraints = right_sword_slash(model.skeleton, frames, edit) if constraint else []
+            if control is not None:
+                constraints = authored_motion_constraints(model.skeleton, frames, control)
             motion = model(
                 prompt,
                 frames,
@@ -194,6 +204,7 @@ def handler(job):
         "license_url": LICENSE_URL,
         **({"motion_constraint": constraint, "constraint_metrics": metrics} if metrics is not None else {}),
         **({"motion_edit_applied": True} if edit is not None else {}),
+        **({"motion_control_applied": True} if control is not None else {}),
     }
 
 
