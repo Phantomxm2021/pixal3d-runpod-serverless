@@ -11,6 +11,12 @@ def rig(source, result):
     sys.path.insert(0, str(UPSTREAM))
     import app
     from app_blender import main as export
+    from gradio.context import LocalContext
+
+    # The official Gradio log hook reads both context variables, including
+    # for calls outside a Gradio web request. This subprocess has no UI.
+    LocalContext.blocks.set(None)
+    LocalContext.event_id.set(None)
 
     if not app.torch.cuda.is_available():
         raise RuntimeError("A CUDA GPU is required for Make-It-Animatable.")
