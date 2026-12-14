@@ -10,12 +10,13 @@ import unittest
 from unittest.mock import patch
 
 import handler
+from run_mia import restore_scene_coordinates
 
 
-def glb(document):
+def glb(document, chunks=b""):
     encoded = json.dumps(document, separators=(",", ":")).encode()
     encoded += b" " * ((-len(encoded)) % 4)
-    return struct.pack("<4sIII4s", b"glTF", 2, 20 + len(encoded), len(encoded), b"JSON") + encoded
+    return struct.pack("<4sIII4s", b"glTF", 2, 20 + len(encoded) + len(chunks), len(encoded), b"JSON") + encoded + chunks
 
 
 SOURCE = glb({"meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]})
@@ -25,6 +26,25 @@ OUTPUT = glb({
     "skins": [{"joints": [1], "inverseBindMatrices": 0}],
     "accessors": [{"type": "MAT4", "count": 1}],
 })
+
+
+class RestoreCoordinatesTests(unittest.TestCase):
+    def test_scene_transform_preserves_bones_skin_and_binary(self):
+        chunks = struct.pack("<I4s4s", 4, b"BIN\0", b"data")
+        inverse = [0, 2, 0, 0, -2, 0, 0, 0, 0, 0, 2, 0, 3, 4, 5, 1]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "rig.glb"
+            path.write_bytes(OUTPUT)
+            document = handler.read_glb(path)
+            document["scenes"] = [{"nodes": [0, 1]}]
+            path.write_bytes(glb(document, chunks))
+            restore_scene_coordinates(path, inverse)
+            result = handler.read_glb(path)
+            self.assertEqual(result["scenes"], [{"nodes": [2]}])
+            self.assertEqual(result["nodes"][:-1], document["nodes"])
+            self.assertEqual(result["nodes"][-1], {"matrix": inverse, "children": [0, 1]})
+            self.assertEqual(result["skins"], document["skins"])
+            self.assertTrue(path.read_bytes().endswith(chunks))
 
 
 class ObjectBody(io.BytesIO):
