@@ -1,6 +1,7 @@
 """Run upstream v1 inference and its Blender static GLB export on the main thread."""
 
 from argparse import Namespace
+import os
 from pathlib import Path
 import sys
 
@@ -63,3 +64,9 @@ def rig(source, result):
 
 if __name__ == "__main__":
     rig(Path(sys.argv[1]), Path(sys.argv[2]))
+    # bpy 4.3 can crash during interpreter teardown after a successful glTF
+    # export. This one-job process has already closed and validated its file.
+    # Avoid that teardown only here; failing jobs retain their nonzero status.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
