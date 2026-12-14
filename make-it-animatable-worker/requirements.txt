@@ -1,0 +1,25 @@
+# Inference dependencies of the pinned official MIA v1 app.
+# CUDA builds of torch, torchvision, torch-cluster and pytorch3d are
+# installed separately by the Dockerfile. Pin them here too so a later
+# dependency cannot replace a CUDA wheel with a different Torch ABI.
+torch==2.1.2+cu121
+torchvision==0.16.2+cu121
+torch-cluster==1.6.3+pt21cu121
+pytorch3d==0.7.7+pt2.1.2cu121
+boto3==1.40.61
+bpy==4.3.0
+einops==0.8.1
+gradio==5.49.1
+huggingface-hub==0.35.3
+matplotlib==3.10.7
+numpy==1.26.4
+plyfile==1.1.2
+potpourri3d==1.2.1
+PyMCubes==0.1.6
+runpod==1.7.13
+scipy==1.15.3
+shapely==2.1.2
+spaces==0.43.0
+timm==1.0.22
+tqdm==4.67.1
+trimesh==4.9.0
