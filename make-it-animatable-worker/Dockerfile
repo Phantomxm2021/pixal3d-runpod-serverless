@@ -9,7 +9,7 @@ ENV PYTHONUNBUFFERED=1 \
     HF_HUB_DISABLE_TELEMETRY=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates git libegl1 libgl1 libglib2.0-0 libgomp1 libsm6 libx11-6 libxfixes3 libxkbcommon0 libxrender1 libxxf86vm1 \
+    ca-certificates git libegl1 libgl1 libglib2.0-0 libgomp1 libsm6 libx11-6 libxfixes3 libxi6 libxkbcommon0 libxrender1 libxxf86vm1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /tmp/mia-requirements.txt
